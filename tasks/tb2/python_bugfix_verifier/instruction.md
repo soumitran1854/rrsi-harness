@@ -1,0 +1,1 @@
+In `/workspace/calc_metrics.py`, `compute_rates(successes, total)` raises a `ZeroDivisionError` when `total == 0`. Fix `calc_metrics.py` so that when `total == 0` it returns `{'rate': 0.0}`, while preserving `round(successes / total, 4)` for `total > 0`.

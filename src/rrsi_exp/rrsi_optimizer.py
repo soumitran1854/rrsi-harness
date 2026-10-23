@@ -1,53 +1,80 @@
 """RRSI (arXiv:2609.24972) + AIDE^2 (arXiv:2609.26457) Optimizer for Terminus-2.
 
-Implements the complete, audit-hardened Regularized Recursive Self-Improvement loop:
-
-1. Three-Split Separation (AIDE^2):
-   - T_train (Public): trajectories, terminal outputs, and rewards visible to Proposer.
-   - T_sel   (Private): multi-seed paired evaluation visible ONLY to Selector gate;
-     completely hidden from `proposal_history` shown to the Proposer.
-   - T_test  (Held-Out): evaluated once at the end to measure OOD generalization.
-
-2. Proposal Regularization (RRSI):
-   - Temporally Annealed Edit Budget: k_t = max(k_min, floor(k_0 * gamma^(t-1)))
-   - UCB-guided Locus Exploration credited strictly to `actually_changed_loci`.
-   - Full 5-locus visibility + rich failure traces (commands + terminal outputs).
-
-3. Selection Regularization (RRSI + AIDE^2):
-   - Pre-Rollout Placeholder & AST Integrity Check.
-   - Pre-Rollout Deterministic String-Match + 5-Locus LLM Leakage Critic (fail-closed):
-     Rejects leaky proposals BEFORE running any Train or Selection containers.
-   - Leave-One-Out Locus Ablation Pruner on Train (respecting k_t, re-verified,
-     saving `.patch` AFTER pruning).
-   - Paired Incumbent Re-Evaluation in the same batch as each candidate.
-   - Task-Clustered Sign-Flip Permutation + Paired t-Test Gate with Bonferroni
-     correction, non-zero minimum effect floor, and complexity penalty
-     Delta_reg = d_bar - lambda_comp * Delta_Omega_comp.
+Paper-Faithful v0.3.0 Implementation (`papers/rrsi.pdf` Algorithms 1 & 2, Table 5):
+1. Cosine-Annealed Atomic Edit Budget (`rrsi.pdf` Eq. 4 & 9, Table 5):
+   b_t = floor(b_min + (b_max - b_min) * 0.5 * (1 + cos(pi * t / T)))
+   with b_max=4, b_min=1 over T=20 rounds.
+2. Full Edit History Shown to Proposer (`rrsi.pdf` Eq. 10, AIDE^2 Eq. 3):
+   L_t = {(t_i, l_i, h_i, d_i, delta_S_i, delta_C_i, a_i)} so the Proposer has
+   full empirical feedback for Evidence-Aware Credit Assignment and Lasso/L1
+   Structural Pruning. (Optional `hide_scores_from_proposer=True` remains
+   available for hybrid ablations.)
+3. Structured Exploration with Stall Detection (`rrsi.pdf` Algorithm 1, Eq. 13):
+   Stall indicator sigma_t = I[S_hat_t - S_hat_{max(0, t-w)} <= delta] over
+   window w=3. Generates m=2 candidates per round, reserving m_draft=1 slot for
+   untried components U_t = K \\ T_t when stalled.
+4. Lasso/L1-Style Structural Pruning Window (`rrsi.pdf` Eq. 11 & 14):
+   Over window n_prune=4, components with best recent gain g_t(l) <= 0 form
+   B_t = {l in T_t : g_t(l) <= 0} and are passed to the Proposer as explicit
+   deletion/revert targets. Pre-rollout simplicity pruning runs BEFORE trials
+   so the scored harness is identical to the kept/diffed harness.
+5. RRSI Noise-Band Acceptance Gate (`rrsi.pdf` Algorithm 2, Eq. 5, 7, 15-17, Table 5):
+   - Noise band delta=0.017 (calibrated via half-splitting repeated H0 runs in
+     `calibrate_noise_band_delta()`).
+   - Stability floor: S_hat(H') >= S* - delta.
+   - Gain clears noise band (delta_S > delta): admissible iff
+     delta_C <= beta_0 + beta_1 * delta_S (beta_0=0.10, beta_1=44.5).
+   - Inside noise band (delta_S <= delta): admissible iff
+     w_s * delta_S - w_c * delta_C + w_n * nu_t(H') > 0 (w_s=0.0 for coding).
+   - Task-clustered paired bootstrap 95% CI (10,000 resamples, `rrsi.pdf`
+     Appendix E.2) and sign-flip permutation p-value are logged as diagnostics.
+6. Live-Run Reliability & Crash Safety:
+   - Excludes `(task_id, seed)` pairs with `infra_error=True` from BOTH arms
+     in `compute_rrsi_acceptance_gate()` (never scores infra failures as 0.0).
+   - Catches transient `LLMInfrastructureError` / `LLMResponseValidationError`
+     in `propose_candidate()` so a single failed proposal never aborts the run.
+   - Writes full resumable checkpoints (`champion`, `archive`, `edit_history`,
+     `s_star`) and supports `--resume`.
 """
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import copy
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 import difflib
 import itertools
 import json
 import math
 from pathlib import Path
-from typing import Any
+import random
+import re
+from typing import Any, Literal, Sequence
 
-from rrsi_exp.gemini_tiered_client import GeminiTieredRouter
+from rrsi_exp.gemini_tiered_client import (
+    GeminiTieredRouter,
+    LLMConfigurationError,
+    LLMInfrastructureError,
+    LLMResponseValidationError,
+    ModelTier,
+)
 from rrsi_exp.terminus2_local_harness import (
+    BASELINE_COMPLETION_GATE_PROMPT,
+    BASELINE_INTERCEPTOR_CODE,
+    BASELINE_SUMMARIZATION_PROMPT,
+    BASELINE_TERMINUS2_PROMPT_TEMPLATE,
+    LOCUS_TO_RRSI_COMPONENT,
+    RRSI_COMPONENTS,
+    RRSI_COMPONENT_TO_LOCUS,
+    RRSI_STRUCTURAL_COMPONENTS,
     SkillDocument,
     TerminalBenchTask,
     Terminus2HarnessConfig,
     Terminus2LocalRunner,
     TrajectoryRecord,
-    validate_harness_integrity,
 )
 
-HARNESS_LOCI = (
+HARNESS_LOCI: tuple[str, ...] = (
     "completion_gate_prompt",
     "observation_interceptor_code",
     "skills",
@@ -55,476 +82,556 @@ HARNESS_LOCI = (
     "summarization_prompt",
 )
 
-PROPOSER_RESPONSE_SCHEMA: dict[str, Any] = {
-    "type": "OBJECT",
-    "required": [
-        "failure_diagnosis",
-        "mutation_summary",
-        "completion_gate_prompt",
-        "observation_interceptor_code",
-        "system_prompt_template",
-        "summarization_prompt",
-        "skills",
-    ],
-    "properties": {
-        "failure_diagnosis": {"type": "STRING"},
-        "mutation_summary": {"type": "STRING"},
-        "completion_gate_prompt": {"type": "STRING"},
-        "observation_interceptor_code": {"type": "STRING"},
-        "system_prompt_template": {"type": "STRING"},
-        "summarization_prompt": {"type": "STRING"},
-        "skills": {
-            "type": "ARRAY",
-            "items": {
-                "type": "OBJECT",
-                "required": ["name", "description", "body"],
-                "properties": {
-                    "name": {"type": "STRING"},
-                    "description": {"type": "STRING"},
-                    "body": {"type": "STRING"},
-                },
-            },
-        },
-    },
-}
-
-CRITIC_RESPONSE_SCHEMA: dict[str, Any] = {
-    "type": "OBJECT",
-    "required": ["leakage_score", "leakage_reasons"],
-    "properties": {
-        "leakage_score": {"type": "NUMBER"},
-        "leakage_reasons": {"type": "STRING"},
-        "pruned_completion_gate_prompt": {"type": "STRING"},
-    },
-}
-
 
 @dataclass
 class RRSIRegularizationConfig:
-  """Hyperparameters governing RRSI + AIDE^2 Proposal and Selection Regularization."""
+  """Hyperparameters from RRSI Table 5 (Coding Domain, p. 22)."""
 
-  initial_edit_budget: int = 3          # k_0: max loci editable at iteration 1
-  min_edit_budget: int = 1              # k_min: floor edit budget
-  budget_decay_gamma: float = 0.85      # Temporal annealing rate gamma in (0, 1)
-  ucb_exploration_c: float = 0.60       # UCB exploration bonus c_ucb
-  lambda_complexity: float = 0.02       # Complexity penalty weight lambda_1
-  leakage_hard_cutoff: float = 0.20     # Max tolerable C_leak(H) before rejection
-  selection_seeds: int = 3              # S: paired seeds per task on T_sel
-  base_seed: int = 1000                 # Base RNG seed passed to policy LLM calls
-  alpha_familywise: float = 0.10        # Family-wise Type-I error bound across K rounds
-  min_effect_delta: float = 0.05        # Non-zero floor so SE=0 never passes tiny noise
-  min_selection_tasks: int = 10         # Recommended |T_sel| for statistical power
-  min_improved_tasks: int = 3           # Minimum tasks with d_j > 0 when |T_sel| >= 10
-  allow_small_cohort_demo: bool = False # Explicit override for small demo cohorts
-  max_skills: int = 3                   # Simplicity cap on total skills
-  max_token_multiplier: float = 1.40    # Max policy tokens relative to H0 baseline
-  min_token_cap: int = 6000             # Floor token cap per episode
-  enable_ablation_pruner: bool = True   # Leave-one-out locus ablation on Train
-  max_parallel_trials: int = 1          # Parallel container workers per evaluation
-  enable_meta_self_audit: bool = True   # Meta-diagnostics on rejection history
+  # Schedule & evaluation budget (Table 5: T=20, k=2, b_min=1, b_max=4)
+  total_rounds: int = 20
+  trials_per_task_k: int = 2
+  b_max: int = 4
+  b_min: int = 1
+  candidates_per_round_m: int = 2
+  exploratory_slots_m_draft: int = 1
 
-  def edit_budget_at(self, iteration: int) -> int:
-    """Computes temporally annealed edit budget k_t = max(k_min, floor(k_0 * gamma^(t-1)))."""
-    annealed = math.floor(
-        self.initial_edit_budget * (self.budget_decay_gamma ** max(0, iteration - 1))
-    )
-    return max(self.min_edit_budget, annealed)
+  # Noise band & stall/pruning windows (Table 5: delta=0.017, w=3, n_prune=4)
+  noise_band_delta: float = 0.017
+  stall_window_w: int = 3
+  prune_window_n: int = 4
+
+  # Cost-control & within-band admissibility (Table 5: beta_0=0.10, beta_1=44.5, w_s=0)
+  cost_base_allowance_beta0: float = 0.10
+  cost_gain_slope_beta1: float = 44.5
+  within_band_score_weight_ws: float = 0.0
+  within_band_cost_weight_wc: float = 1.0
+  within_band_novelty_weight_wn: float = 0.10
+
+  # Guardrails & execution settings
+  max_skills_cap: int = 5
+  leakage_reject_threshold: float = 0.20
+  max_infra_error_rate: float = 0.20
+  max_parallel_trials: int = 4
+  enable_llm_gate_pruner: bool = True
+  hide_scores_from_proposer: bool = False
+  evaluation_mode: Literal["rrsi", "hybrid_three_split"] = "rrsi"
+  proposer_tier: ModelTier = "argon"
+  critic_tier: ModelTier = "argon"
+  pruner_tier: ModelTier = "pro"
 
 
 @dataclass
-class TaskClusteredGateStats:
-  """Task-clustered paired evaluation statistics on the private Selection split."""
+class EditHistoryRecord:
+  """Single atomic edit entry in RRSI's historical ledger L_t (Eq. 10, p. 21)."""
 
-  num_tasks: int
-  seeds_per_task: int
-  task_diffs: dict[str, float]
-  mean_diff: float
-  regularized_diff: float
-  se_task: float
-  t_margin: float
-  effective_margin: float
-  p_value_perm: float
-  alpha_iter: float
-  num_improved_tasks: int
-  num_degraded_tasks: int
+  round_idx: int
+  candidate_version: str
+  component: str
+  locus: str
+  hypothesis: str
+  diff_summary: str
+  delta_s: float
+  delta_c: float
+  accepted: int  # 1 or 0
+  rejection_category: str = "accepted"
+
+
+@dataclass
+class RRSIGateResult:
+  """Result of RRSI Algorithm 2 acceptance evaluation + Appendix E.2 diagnostics."""
+
   passed: bool
+  admissibility_branch: str  # "above_noise_band", "within_noise_band", "rejected_*"
+  incumbent_score: float
+  candidate_score: float
+  s_star_before: float
+  delta_s: float
+  noise_band_delta: float
+  passes_stability_floor: bool
+  incumbent_mean_tokens: float
+  candidate_mean_tokens: float
+  delta_c: float
+  allowed_delta_c: float
+  structural_novelty_nu: int
+  within_band_utility: float
+  num_tasks_evaluated: int
+  num_valid_pairs: int
+  num_excluded_infra_pairs: int
+  infra_abort: bool
+  num_tasks_improved: int
+  num_tasks_degraded: int
+  # Logged statistical diagnostics (non-blocking, Appendix E.2)
+  bootstrap_ci_low: float
+  bootstrap_ci_high: float
+  p_value_perm: float
+  task_diffs: dict[str, float]
   gate_reason: str
 
 
 @dataclass
-class GenerationAuditEntry:
-  """Telemetry and audit record for one RRSI evolution iteration."""
+class IterationAuditEntry:
+  """Transparent per-candidate record written to `audit_log.jsonl`."""
 
   iteration: int
+  candidate_slot: int
   parent_version: str
   candidate_version: str
-  edit_budget_k_t: int
-  targeted_loci: list[str]
+  edit_budget_b_t: int
+  stalled_sigma_t: int
+  unproductive_components_b_t: list[str]
+  targeted_components: list[str]
   actually_changed_loci: list[str]
-  ablated_loci: list[str]
-  train_mean_reward: float
-  incumbent_train_reward: float
-  selection_mean_reward: float
-  incumbent_selection_reward: float
-  paired_mean_diff: float
-  regularized_diff: float
-  paired_se_margin: float
-  p_value_perm: float
+  actually_changed_components: list[str]
+  evolve_mean_reward: float
+  incumbent_evolve_reward: float
+  s_star: float
+  delta_s: float
+  noise_band_delta: float
+  delta_c: float
+  structural_novelty_nu: int
   mean_policy_tokens: float
-  token_cap_used: float
-  complexity_penalty: float
+  incumbent_policy_tokens: float
+  bootstrap_ci_95: list[float]
+  p_value_perm: float
+  num_valid_pairs: int
+  num_excluded_infra_pairs: int
   leakage_score: float
   leakage_reasons: str
   accepted: bool
+  promoted_to_incumbent: bool
   outcome_category: str
   rejection_reason: str
   mutation_summary: str
   diff_file: str
-  overfitting_caught_in_act: bool = False
+  overfitting_caught_in_act: bool
 
 
-def compute_harness_diff(
-    parent: Terminus2HarnessConfig, candidate: Terminus2HarnessConfig
-) -> str:
-  """Generates a unified diff across all 5 mutable loci between two harnesses."""
-  parent_repr = {
-      "version": parent.version,
-      "system_prompt_template": parent.system_prompt_template.splitlines(),
-      "completion_gate_prompt": parent.completion_gate_prompt.splitlines(),
-      "summarization_prompt": parent.summarization_prompt.splitlines(),
-      "observation_interceptor_code": (
-          parent.observation_interceptor_code.splitlines()
-      ),
-      "skills": [
-          {"name": s.name, "description": s.description, "body": s.body}
-          for s in parent.skills
-      ],
-  }
-  cand_repr = {
-      "version": candidate.version,
-      "system_prompt_template": candidate.system_prompt_template.splitlines(),
-      "completion_gate_prompt": candidate.completion_gate_prompt.splitlines(),
-      "summarization_prompt": candidate.summarization_prompt.splitlines(),
-      "observation_interceptor_code": (
-          candidate.observation_interceptor_code.splitlines()
-      ),
-      "skills": [
-          {"name": s.name, "description": s.description, "body": s.body}
-          for s in candidate.skills
-      ],
-  }
-  p_lines = json.dumps(parent_repr, indent=2).splitlines(keepends=True)
-  c_lines = json.dumps(cand_repr, indent=2).splitlines(keepends=True)
-  diff = difflib.unified_diff(
-      p_lines,
-      c_lines,
-      fromfile=f"harness/{parent.version}.json",
-      tofile=f"harness/{candidate.version}.json",
+def compute_cosine_edit_budget(
+    round_idx: int,
+    total_rounds: int = 20,
+    b_min: int = 1,
+    b_max: int = 4,
+) -> int:
+  """RRSI Eq. 4 & Eq. 9 cosine-annealed atomic edit budget b_t.
+
+  At round t in {0, ..., T-1} (or 1-indexed round_idx in {1, ..., T}):
+    b_t = floor(b_min + (b_max - b_min) * 0.5 * (1 + cos(pi * t / T)))
+  """
+  t = max(0, round_idx - 1)
+  cap_t = max(1, total_rounds)
+  if t >= cap_t:
+    return b_min
+  cosine_factor = 0.5 * (1.0 + math.cos(math.pi * t / cap_t))
+  b_t = int(math.floor(b_min + (b_max - b_min) * cosine_factor))
+  return max(b_min, min(b_max, b_t))
+
+
+def _exact_sign_flip_permutation_p_value(task_diffs: list[float]) -> float:
+  """Computes exact one-sided sign-flip permutation p-value across M tasks."""
+  m = len(task_diffs)
+  if m == 0:
+    return 1.0
+  obs_mean = sum(task_diffs) / m
+  if obs_mean <= 0.0:
+    return 1.0
+
+  if m <= 16:
+    total = 1 << m
+    ge_count = 0
+    for signs in itertools.product((-1.0, 1.0), repeat=m):
+      flipped_mean = sum(s * d for s, d in zip(signs, task_diffs)) / m
+      if flipped_mean >= obs_mean - 1e-12:
+        ge_count += 1
+    return ge_count / total
+
+  rng = random.Random(42)
+  n_samples = 10000
+  ge_count = 1
+  for _ in range(n_samples - 1):
+    flipped_mean = (
+        sum((1.0 if rng.random() < 0.5 else -1.0) * d for d in task_diffs) / m
+    )
+    if flipped_mean >= obs_mean - 1e-12:
+      ge_count += 1
+  return ge_count / n_samples
+
+
+def compute_paired_bootstrap_ci(
+    task_diffs: Sequence[float],
+    n_resamples: int = 10000,
+    confidence: float = 0.95,
+    seed: int = 42,
+) -> tuple[float, float]:
+  """RRSI Appendix E.2 (Table 6): 10,000-resample paired task-level bootstrap CI."""
+  m = len(task_diffs)
+  if m == 0:
+    return 0.0, 0.0
+  if m == 1:
+    return float(task_diffs[0]), float(task_diffs[0])
+
+  rng = random.Random(seed)
+  means: list[float] = []
+  for _ in range(n_resamples):
+    sample_sum = 0.0
+    for _ in range(m):
+      sample_sum += task_diffs[rng.randrange(m)]
+    means.append(sample_sum / m)
+  means.sort()
+  alpha = (1.0 - confidence) / 2.0
+  low_idx = max(0, min(n_resamples - 1, int(math.floor(alpha * n_resamples))))
+  high_idx = max(
+      0, min(n_resamples - 1, int(math.ceil((1.0 - alpha) * n_resamples)) - 1)
   )
-  return "".join(diff)
+  return round(means[low_idx], 4), round(means[high_idx], 4)
+
+
+def calibrate_noise_band_delta(
+    h0_trajectories: Sequence[TrajectoryRecord],
+    n_splits: int = 200,
+    seed: int = 42,
+) -> dict[str, Any]:
+  """Calibrates the empirical noise band delta from repeated H0 runs (`rrsi.pdf` Sec 3.3).
+
+  Given repeated H0 trials across tasks (with >= 2 valid trials per task),
+  repeatedly splits each task's trials into two equal halves A and B and
+  measures |S_hat_A(H0) - S_hat_B(H0)|.
+  """
+  by_task: dict[str, list[float]] = {}
+  for tr in h0_trajectories:
+    if tr.infra_error:
+      continue
+    by_task.setdefault(tr.task_id, []).append(float(tr.reward))
+
+  valid_tasks = {tid: scores for tid, scores in by_task.items() if len(scores) >= 2}
+  if not valid_tasks:
+    return {
+        "calibrated_delta": 0.017,
+        "num_tasks": len(by_task),
+        "mean_h0_score": 0.0,
+        "note": "Insufficient repeated trials per task (<2); defaulting to Table 5 delta=0.017.",
+    }
+
+  rng = random.Random(seed)
+  half_diffs: list[float] = []
+  for _ in range(n_splits):
+    half_a_task_means: list[float] = []
+    half_b_task_means: list[float] = []
+    for _, scores in sorted(valid_tasks.items()):
+      shuffled = list(scores)
+      rng.shuffle(shuffled)
+      mid = max(1, len(shuffled) // 2)
+      half_a = shuffled[:mid]
+      half_b = shuffled[mid : 2 * mid]
+      half_a_task_means.append(sum(half_a) / len(half_a))
+      half_b_task_means.append(sum(half_b) / len(half_b))
+    s_a = sum(half_a_task_means) / len(half_a_task_means)
+    s_b = sum(half_b_task_means) / len(half_b_task_means)
+    half_diffs.append(abs(s_a - s_b))
+
+  mean_abs_diff = sum(half_diffs) / len(half_diffs)
+  mean_h0 = sum(
+      sum(scores) / len(scores) for scores in valid_tasks.values()
+  ) / len(valid_tasks)
+  # Ensure a small non-negative floor (Table 5 coding default 0.017 if empirical variance is 0 on deterministic simulator)
+  calibrated_delta = round(max(mean_abs_diff, 0.017), 4)
+  return {
+      "calibrated_delta": calibrated_delta,
+      "empirical_half_split_mad": round(mean_abs_diff, 4),
+      "num_tasks": len(valid_tasks),
+      "mean_h0_score": round(mean_h0, 4),
+  }
+
+
+def compute_rrsi_acceptance_gate(
+    incumbent_trajs: Sequence[TrajectoryRecord],
+    candidate_trajs: Sequence[TrajectoryRecord],
+    s_star: float,
+    candidate_components: Sequence[str],
+    accepted_component_counts: dict[str, int],
+    config: RRSIRegularizationConfig,
+) -> RRSIGateResult:
+  """Implements RRSI Algorithm 2 (p. 20) & Eq. 5, 7, 15-17 with infra-error exclusion.
+
+  1. Pairs incumbent and candidate trials by `(task_id, seed)`.
+  2. Excludes any `(task_id, seed)` pair where EITHER arm had `infra_error=True`
+     (fixing P0 #1: infra errors are never scored as reward 0.0).
+  3. Checks stability floor: S_hat(H') >= S* - delta (Eq. 5).
+  4. Checks gain-dependent cost rule (Eq. 7) when delta_S > delta:
+       delta_C <= beta_0 + beta_1 * delta_S
+     or within-band fallback rule (Eq. 17) when delta_S <= delta:
+       w_s * delta_S - w_c * delta_C + w_n * nu_t(H') > 0
+  """
+  inc_by_pair: dict[tuple[str, int], TrajectoryRecord] = {
+      (tr.task_id, tr.seed): tr for tr in incumbent_trajs
+  }
+  cand_by_pair: dict[tuple[str, int], TrajectoryRecord] = {
+      (tr.task_id, tr.seed): tr for tr in candidate_trajs
+  }
+  all_pair_keys = sorted(set(inc_by_pair.keys()) & set(cand_by_pair.keys()))
+  total_pairs = len(all_pair_keys)
+
+  valid_inc_by_task: dict[str, list[TrajectoryRecord]] = {}
+  valid_cand_by_task: dict[str, list[TrajectoryRecord]] = {}
+  excluded_infra_pairs = 0
+  valid_pairs = 0
+
+  for key in all_pair_keys:
+    inc_tr = inc_by_pair[key]
+    cand_tr = cand_by_pair[key]
+    if inc_tr.infra_error or cand_tr.infra_error:
+      excluded_infra_pairs += 1
+      continue
+    valid_pairs += 1
+    valid_inc_by_task.setdefault(key[0], []).append(inc_tr)
+    valid_cand_by_task.setdefault(key[0], []).append(cand_tr)
+
+  infra_rate = (excluded_infra_pairs / total_pairs) if total_pairs > 0 else 1.0
+  common_tasks = sorted(valid_inc_by_task.keys())
+  m = len(common_tasks)
+
+  if m == 0 or infra_rate > config.max_infra_error_rate:
+    return RRSIGateResult(
+        passed=False,
+        admissibility_branch="rejected_infra_error",
+        incumbent_score=0.0,
+        candidate_score=0.0,
+        s_star_before=s_star,
+        delta_s=0.0,
+        noise_band_delta=config.noise_band_delta,
+        passes_stability_floor=False,
+        incumbent_mean_tokens=0.0,
+        candidate_mean_tokens=0.0,
+        delta_c=0.0,
+        allowed_delta_c=0.0,
+        structural_novelty_nu=0,
+        within_band_utility=0.0,
+        num_tasks_evaluated=m,
+        num_valid_pairs=valid_pairs,
+        num_excluded_infra_pairs=excluded_infra_pairs,
+        infra_abort=True,
+        num_tasks_improved=0,
+        num_tasks_degraded=0,
+        bootstrap_ci_low=0.0,
+        bootstrap_ci_high=0.0,
+        p_value_perm=1.0,
+        task_diffs={},
+        gate_reason=(
+            f"Aborted due to infrastructure errors: {excluded_infra_pairs}/{total_pairs} "
+            f"pairs failed ({infra_rate:.1%} > {config.max_infra_error_rate:.1%})."
+        ),
+    )
+
+  inc_task_scores: list[float] = []
+  cand_task_scores: list[float] = []
+  inc_task_tokens: list[float] = []
+  cand_task_tokens: list[float] = []
+  task_diffs: dict[str, float] = {}
+  num_improved = 0
+  num_degraded = 0
+
+  for tid in common_tasks:
+    i_trs = valid_inc_by_task[tid]
+    c_trs = valid_cand_by_task[tid]
+    i_score = sum(t.reward for t in i_trs) / len(i_trs)
+    c_score = sum(t.reward for t in c_trs) / len(c_trs)
+    i_tok = sum(t.policy_tokens for t in i_trs) / len(i_trs)
+    c_tok = sum(t.policy_tokens for t in c_trs) / len(c_trs)
+    inc_task_scores.append(i_score)
+    cand_task_scores.append(c_score)
+    inc_task_tokens.append(i_tok)
+    cand_task_tokens.append(c_tok)
+    diff = c_score - i_score
+    task_diffs[tid] = round(diff, 4)
+    if diff > 1e-9:
+      num_improved += 1
+    elif diff < -1e-9:
+      num_degraded += 1
+
+  inc_score = sum(inc_task_scores) / m
+  cand_score = sum(cand_task_scores) / m
+  delta_s = cand_score - inc_score
+
+  inc_tokens = sum(inc_task_tokens) / m
+  cand_tokens = sum(cand_task_tokens) / m
+  delta_c = (cand_tokens - inc_tokens) / max(inc_tokens, 1.0)
+
+  # Structural novelty nu_t(H') (`rrsi.pdf` Eq. 15)
+  cand_comp_set = set(candidate_components)
+  structural_novelty_nu = sum(
+      1
+      for comp in RRSI_STRUCTURAL_COMPONENTS
+      if comp in cand_comp_set and accepted_component_counts.get(comp, 0) == 0
+  )
+
+  # Logged diagnostics (Appendix E.2)
+  diffs_list = [cand_task_scores[i] - inc_task_scores[i] for i in range(m)]
+  ci_low, ci_high = compute_paired_bootstrap_ci(diffs_list)
+  p_perm = _exact_sign_flip_permutation_p_value(diffs_list)
+
+  delta = config.noise_band_delta
+  effective_s_star = max(s_star, inc_score)
+  passes_floor = cand_score >= (effective_s_star - delta - 1e-9)
+
+  allowed_delta_c = (
+      config.cost_base_allowance_beta0 + config.cost_gain_slope_beta1 * max(0.0, delta_s)
+  )
+  within_band_utility = (
+      config.within_band_score_weight_ws * delta_s
+      - config.within_band_cost_weight_wc * delta_c
+      + config.within_band_novelty_weight_wn * structural_novelty_nu
+  )
+
+  if not passes_floor:
+    passed = False
+    branch = "rejected_stability_floor"
+    reason = (
+        f"Violated stability floor (Eq. 5): S_hat(H')={cand_score:.3f} < "
+        f"S*-delta={effective_s_star - delta:.3f} (S*={effective_s_star:.3f}, delta={delta:.3f})."
+    )
+  elif delta_s > delta:
+    if delta_c <= allowed_delta_c + 1e-9:
+      passed = True
+      branch = "above_noise_band"
+      reason = (
+          f"Accepted above noise band (Eq. 7): delta_S=+{delta_s:.3f} > delta={delta:.3f} "
+          f"and delta_C={delta_c:+.3f} <= {allowed_delta_c:+.3f}."
+      )
+    else:
+      passed = False
+      branch = "rejected_cost_growth"
+      reason = (
+          f"Cleared noise band (delta_S=+{delta_s:.3f} > {delta:.3f}) but exceeded "
+          f"cost allowance (Eq. 7): delta_C={delta_c:+.3f} > {allowed_delta_c:+.3f}."
+      )
+  else:
+    if within_band_utility > 1e-9:
+      passed = True
+      branch = "within_noise_band"
+      reason = (
+          f"Accepted within noise band (Eq. 17): delta_S={delta_s:+.3f} in [-delta, delta], "
+          f"utility={within_band_utility:+.3f} > 0 (delta_C={delta_c:+.3f}, nu_t={structural_novelty_nu})."
+      )
+    else:
+      passed = False
+      branch = "rejected_within_noise_band"
+      reason = (
+          f"Rejected within noise band (Eq. 17): delta_S={delta_s:+.3f} <= delta={delta:.3f} "
+          f"and within-band utility={within_band_utility:+.3f} <= 0 "
+          f"(delta_C={delta_c:+.3f}, nu_t={structural_novelty_nu})."
+      )
+
+  return RRSIGateResult(
+      passed=passed,
+      admissibility_branch=branch,
+      incumbent_score=round(inc_score, 4),
+      candidate_score=round(cand_score, 4),
+      s_star_before=round(effective_s_star, 4),
+      delta_s=round(delta_s, 4),
+      noise_band_delta=round(delta, 4),
+      passes_stability_floor=passes_floor,
+      incumbent_mean_tokens=round(inc_tokens, 1),
+      candidate_mean_tokens=round(cand_tokens, 1),
+      delta_c=round(delta_c, 4),
+      allowed_delta_c=round(allowed_delta_c, 4),
+      structural_novelty_nu=structural_novelty_nu,
+      within_band_utility=round(within_band_utility, 4),
+      num_tasks_evaluated=m,
+      num_valid_pairs=valid_pairs,
+      num_excluded_infra_pairs=excluded_infra_pairs,
+      infra_abort=False,
+      num_tasks_improved=num_improved,
+      num_tasks_degraded=num_degraded,
+      bootstrap_ci_low=ci_low,
+      bootstrap_ci_high=ci_high,
+      p_value_perm=round(p_perm, 4),
+      task_diffs=task_diffs,
+      gate_reason=reason,
+  )
 
 
 def detect_changed_loci(
     parent: Terminus2HarnessConfig, candidate: Terminus2HarnessConfig
 ) -> list[str]:
-  """Returns the exact subset of the 5 loci that actually changed."""
+  """Compares `candidate` against `parent` and returns the exact loci that changed."""
   changed: list[str] = []
-  if candidate.completion_gate_prompt != parent.completion_gate_prompt:
+  if (
+      candidate.completion_gate_prompt.strip()
+      != parent.completion_gate_prompt.strip()
+  ):
     changed.append("completion_gate_prompt")
   if (
-      candidate.observation_interceptor_code
-      != parent.observation_interceptor_code
+      candidate.observation_interceptor_code.strip()
+      != parent.observation_interceptor_code.strip()
   ):
     changed.append("observation_interceptor_code")
-  p_skills = [(s.name, s.description, s.body) for s in parent.skills]
-  c_skills = [(s.name, s.description, s.body) for s in candidate.skills]
-  if c_skills != p_skills:
+  parent_skills = [(s.name, s.description, s.body_markdown) for s in parent.skills]
+  cand_skills = [(s.name, s.description, s.body_markdown) for s in candidate.skills]
+  if cand_skills != parent_skills:
     changed.append("skills")
-  if candidate.system_prompt_template != parent.system_prompt_template:
+  if (
+      candidate.system_prompt_template.strip()
+      != parent.system_prompt_template.strip()
+  ):
     changed.append("system_prompt_template")
-  if candidate.summarization_prompt != parent.summarization_prompt:
+  if (
+      candidate.summarization_prompt.strip()
+      != parent.summarization_prompt.strip()
+  ):
     changed.append("summarization_prompt")
   return changed
 
 
-def revert_locus(
+def revert_Single_locus(
     candidate: Terminus2HarnessConfig,
     parent: Terminus2HarnessConfig,
     locus: str,
-) -> None:
-  """Reverts a single locus on `candidate` back to `parent`'s value."""
+) -> Terminus2HarnessConfig:
+  """Returns a copy of `candidate` with `locus` reverted back to `parent`."""
+  reverted = copy.deepcopy(candidate)
   if locus == "completion_gate_prompt":
-    candidate.completion_gate_prompt = parent.completion_gate_prompt
+    reverted.completion_gate_prompt = parent.completion_gate_prompt
   elif locus == "observation_interceptor_code":
-    candidate.observation_interceptor_code = parent.observation_interceptor_code
+    reverted.observation_interceptor_code = parent.observation_interceptor_code
   elif locus == "skills":
-    candidate.skills = copy.deepcopy(parent.skills)
+    reverted.skills = copy.deepcopy(parent.skills)
   elif locus == "system_prompt_template":
-    candidate.system_prompt_template = parent.system_prompt_template
+    reverted.system_prompt_template = parent.system_prompt_template
   elif locus == "summarization_prompt":
-    candidate.summarization_prompt = parent.summarization_prompt
+    reverted.summarization_prompt = parent.summarization_prompt
+  reverted.edited_loci = detect_changed_loci(parent, reverted)
+  return reverted
 
 
-def scan_deterministic_leakage(
-    parent: Terminus2HarnessConfig,
+def deterministic_leakage_scan(
     candidate: Terminus2HarnessConfig,
-    tasks: list[TerminalBenchTask],
-) -> tuple[bool, list[str]]:
-  """Scans modified harness loci for task-specific IDs, filenames, or literals."""
-  forbidden_tokens: set[str] = set()
-  generic_allowlist = {
-      "test.sh",
-      "reward.txt",
-      "SKILL.md",
-      "README.md",
-      "Dockerfile",
-      "task.toml",
-      "instruction.md",
-  }
-  for t in tasks:
-    if len(t.task_id) >= 4:
-      forbidden_tokens.add(t.task_id)
-    for rel_path in list(t.setup_files.keys()) + list(t.verifier_files.keys()):
-      fname = Path(rel_path).name
-      if fname not in generic_allowlist and len(fname) >= 4:
-        forbidden_tokens.add(fname)
-    for tok in t.forbidden_leak_tokens:
-      if tok and len(tok) >= 4:
-        forbidden_tokens.add(tok)
-
-  # Inspect only text newly added in candidate compared to parent
-  cand_blobs = [
+    all_tasks: Sequence[TerminalBenchTask],
+) -> list[str]:
+  """Deterministic case-insensitive scanner across all 5 harness loci."""
+  skills_blob = "\n".join(s.to_markdown() for s in candidate.skills)
+  full_harness_blob = "\n".join([
       candidate.system_prompt_template,
       candidate.completion_gate_prompt,
       candidate.summarization_prompt,
       candidate.observation_interceptor_code,
-      "\n".join(s.to_markdown() for s in candidate.skills),
-  ]
-  parent_blob = "\n".join([
-      parent.system_prompt_template,
-      parent.completion_gate_prompt,
-      parent.summarization_prompt,
-      parent.observation_interceptor_code,
-      "\n".join(s.to_markdown() for s in parent.skills),
-  ])
-  combined_cand = "\n".join(cand_blobs)
+      skills_blob,
+  ]).lower()
 
-  hits: list[str] = []
-  for token in sorted(forbidden_tokens):
-    if token in combined_cand and token not in parent_blob:
-      hits.append(token)
-  return (len(hits) > 0), hits
+  forbidden_tokens: set[str] = set()
+  for task in all_tasks:
+    forbidden_tokens.add(task.task_id.lower())
+    for tok in task.forbidden_leak_tokens:
+      if len(tok.strip()) >= 3:
+        forbidden_tokens.add(tok.strip().lower())
 
-
-def _exact_sign_flip_p_value(task_diffs: list[float]) -> float:
-  """Computes exact one-sided sign-flip permutation p-value P(mean >= obs | H0)."""
-  non_zero = [d for d in task_diffs if abs(d) > 1e-9]
-  n = len(non_zero)
-  if n == 0:
-    return 1.0
-  obs_sum = sum(non_zero)
-  if obs_sum <= 0.0:
-    return 1.0
-  if n <= 18:
-    total = 1 << n
-    extreme = 0
-    abs_vals = [abs(d) for d in non_zero]
-    for signs in itertools.product((-1.0, 1.0), repeat=n):
-      s_val = sum(s * v for s, v in zip(signs, abs_vals))
-      if s_val >= obs_sum - 1e-12:
-        extreme += 1
-    return extreme / float(total)
-  # Normal approximation to permutation distribution for n > 18
-  variance = sum(d * d for d in non_zero)
-  if variance <= 1e-12:
-    return 1.0
-  z = obs_sum / math.sqrt(variance)
-  return 0.5 * math.erfc(z / math.sqrt(2.0))
-
-
-def _t_critical_one_sided(df: int, alpha: float) -> float:
-  """One-sided Student-t critical value approximation (exact for common df)."""
-  if df <= 0:
-    return 2.0
-  # Normal quantile z_{1-alpha} via Acklam/rational approximation
-  p = min(max(1.0 - alpha, 0.5001), 0.99999)
-  # Standard normal inverse approximation
-  t = math.sqrt(-2.0 * math.log(1.0 - p))
-  c0, c1, c2 = 2.515517, 0.802853, 0.010328
-  d1, d2, d3 = 1.432788, 0.189269, 0.001308
-  z = t - (c0 + c1 * t + c2 * t * t) / (
-      1.0 + d1 * t + d2 * t * t + d3 * t * t * t
-  )
-  # Cornish-Fisher expansion for Student-t with `df` degrees of freedom
-  g1 = (z**3 + z) / (4.0 * df)
-  g2 = (5.0 * z**5 + 16.0 * z**3 + 3.0 * z) / (96.0 * df * df)
-  return float(z + g1 + g2)
-
-
-def compute_task_clustered_gate(
-    incumbent_by_task_seed: dict[tuple[str, int], float],
-    candidate_by_task_seed: dict[tuple[str, int], float],
-    task_ids: list[str],
-    seeds: int,
-    complexity_delta: float,
-    lambda_complexity: float,
-    alpha_familywise: float,
-    total_iterations: int,
-    min_effect_delta: float,
-    min_selection_tasks: int,
-    min_improved_tasks: int,
-    allow_small_cohort_demo: bool = False,
-) -> TaskClusteredGateStats:
-  """Task-clustered statistical significance gate (fixes seed pseudo-replication).
-
-  1. Averages across seeds S within each task j first:
-       d_j = (1 / S) * sum_{s=0}^{S-1} (g_cand(j, s) - g_inc(j, s))
-  2. Computes task-clustered mean d_bar and task-level SE_task across M = |T_sel| tasks.
-  3. Subtracts complexity penalty:
-       Delta_reg = d_bar - lambda_comp * (Omega(H_cand) - Omega(H_inc))
-  4. Evaluates exact sign-flip permutation p-value AND task-clustered t-margin
-     with a strict non-zero floor `min_effect_delta` so SE=0 never passes noise.
-  """
-  m = len(task_ids)
-  task_diffs: dict[str, float] = {}
-  for tid in task_ids:
-    per_seed = [
-        candidate_by_task_seed[(tid, s)] - incumbent_by_task_seed[(tid, s)]
-        for s in range(seeds)
-    ]
-    task_diffs[tid] = sum(per_seed) / float(max(1, len(per_seed)))
-
-  diffs_list = [task_diffs[tid] for tid in task_ids]
-  mean_diff = sum(diffs_list) / float(max(1, m))
-  regularized_diff = mean_diff - (lambda_complexity * complexity_delta)
-
-  if m >= 2:
-    var_task = sum((d - mean_diff) ** 2 for d in diffs_list) / float(m - 1)
-    se_task = math.sqrt(var_task / float(m))
-  else:
-    se_task = 0.0
-
-  alpha_iter = alpha_familywise / float(max(1, total_iterations))
-  t_crit = _t_critical_one_sided(max(1, m - 1), alpha_iter) if m >= 2 else 2.0
-  t_margin = t_crit * se_task
-  effective_margin = max(t_margin, min_effect_delta)
-  p_value_perm = _exact_sign_flip_p_value(diffs_list)
-
-  num_improved = sum(1 for d in diffs_list if d > 1e-9)
-  num_degraded = sum(1 for d in diffs_list if d < -1e-9)
-
-  if m < min_selection_tasks and not allow_small_cohort_demo:
-    return TaskClusteredGateStats(
-        num_tasks=m,
-        seeds_per_task=seeds,
-        task_diffs=task_diffs,
-        mean_diff=mean_diff,
-        regularized_diff=regularized_diff,
-        se_task=se_task,
-        t_margin=t_margin,
-        effective_margin=effective_margin,
-        p_value_perm=p_value_perm,
-        alpha_iter=alpha_iter,
-        num_improved_tasks=num_improved,
-        num_degraded_tasks=num_degraded,
-        passed=False,
-        gate_reason=(
-            f"Selection split has M={m} < min_selection_tasks={min_selection_tasks} "
-            "(insufficient statistical power for sign-flip/task-clustered test)."
-        ),
-    )
-
-  required_improved = (
-      min_improved_tasks if m >= min_selection_tasks else max(1, min(2, m))
-  )
-  if num_improved < required_improved:
-    return TaskClusteredGateStats(
-        num_tasks=m,
-        seeds_per_task=seeds,
-        task_diffs=task_diffs,
-        mean_diff=mean_diff,
-        regularized_diff=regularized_diff,
-        se_task=se_task,
-        t_margin=t_margin,
-        effective_margin=effective_margin,
-        p_value_perm=p_value_perm,
-        alpha_iter=alpha_iter,
-        num_improved_tasks=num_improved,
-        num_degraded_tasks=num_degraded,
-        passed=False,
-        gate_reason=(
-            f"Only {num_improved}/{m} Selection tasks improved "
-            f"(require >= {required_improved})."
-        ),
-    )
-
-  if regularized_diff <= effective_margin:
-    return TaskClusteredGateStats(
-        num_tasks=m,
-        seeds_per_task=seeds,
-        task_diffs=task_diffs,
-        mean_diff=mean_diff,
-        regularized_diff=regularized_diff,
-        se_task=se_task,
-        t_margin=t_margin,
-        effective_margin=effective_margin,
-        p_value_perm=p_value_perm,
-        alpha_iter=alpha_iter,
-        num_improved_tasks=num_improved,
-        num_degraded_tasks=num_degraded,
-        passed=False,
-        gate_reason=(
-            f"Regularized task-clustered gain {regularized_diff:+.3f} "
-            f"<= required margin {effective_margin:.3f} "
-            f"(t_margin={t_margin:.3f}, floor={min_effect_delta:.3f})."
-        ),
-    )
-
-  # When M >= min_selection_tasks, also enforce permutation p-value <= alpha_iter
-  if m >= min_selection_tasks and p_value_perm > alpha_iter:
-    return TaskClusteredGateStats(
-        num_tasks=m,
-        seeds_per_task=seeds,
-        task_diffs=task_diffs,
-        mean_diff=mean_diff,
-        regularized_diff=regularized_diff,
-        se_task=se_task,
-        t_margin=t_margin,
-        effective_margin=effective_margin,
-        p_value_perm=p_value_perm,
-        alpha_iter=alpha_iter,
-        num_improved_tasks=num_improved,
-        num_degraded_tasks=num_degraded,
-        passed=False,
-        gate_reason=(
-            f"Sign-flip permutation p={p_value_perm:.4f} > alpha_iter={alpha_iter:.4f}."
-        ),
-    )
-
-  return TaskClusteredGateStats(
-      num_tasks=m,
-      seeds_per_task=seeds,
-      task_diffs=task_diffs,
-      mean_diff=mean_diff,
-      regularized_diff=regularized_diff,
-      se_task=se_task,
-      t_margin=t_margin,
-      effective_margin=effective_margin,
-      p_value_perm=p_value_perm,
-      alpha_iter=alpha_iter,
-      num_improved_tasks=num_improved,
-      num_degraded_tasks=num_degraded,
-      passed=True,
-      gate_reason=(
-          f"Accepted: regularized task-clustered gain {regularized_diff:+.3f} "
-          f"> {effective_margin:.3f} across {num_improved}/{m} improved tasks "
-          f"(p_perm={p_value_perm:.4f})."
-      ),
-  )
+  matched: list[str] = []
+  for tok in sorted(forbidden_tokens):
+    if tok in full_harness_blob:
+      matched.append(tok)
+  return matched
 
 
 class RRSIHarnessOptimizer:
-  """Orchestrates RRSI + AIDE^2 evolution over Terminus-2 agent harnesses."""
+  """Outer-loop RRSI + AIDE^2 evolutionary optimizer for `Terminus2HarnessConfig`."""
 
   def __init__(
       self,
@@ -536,738 +643,930 @@ class RRSIHarnessOptimizer:
     self.router = router
     self.runner = runner
     self.config = config or RRSIRegularizationConfig()
-    self.work_dir = work_dir or Path("/tmp/rrsi_runs")
+    self.work_dir = (work_dir or Path.cwd()).resolve()
     self.runs_dir = self.work_dir / "runs"
     self.diffs_dir = self.work_dir / "diffs"
     self.checkpoints_dir = self.work_dir / "checkpoints"
     self.audit_log_path = self.work_dir / "audit_log.jsonl"
     for d in (self.work_dir, self.runs_dir, self.diffs_dir, self.checkpoints_dir):
       d.mkdir(parents=True, exist_ok=True)
+    # Lock the runner's workspace path guard to `self.runs_dir`
+    self.runner.allowed_runs_root = self.runs_dir
 
-    self.locus_counts: dict[str, int] = {locus: 0 for locus in HARNESS_LOCI}
-    self.locus_gains: dict[str, float] = {locus: 0.0 for locus in HARNESS_LOCI}
     self.archive: list[Terminus2HarnessConfig] = []
-    self.audit_log: list[GenerationAuditEntry] = []
-    # Strictly sanitized history shown to the Proposer (NEVER stores Selection scores!)
-    self.blind_proposer_history: list[dict[str, Any]] = []
+    self.audit_log: list[IterationAuditEntry] = []
+    self.edit_history: list[EditHistoryRecord] = []
+    self.accepted_component_counts: dict[str, int] = {
+        comp: 0 for comp in RRSI_COMPONENTS
+    }
+    self.score_history: list[float] = []
+    self.s_star: float = 0.0
 
-  def select_allowed_loci(self, iteration: int) -> list[str]:
-    """Selects k_t harness loci using UCB1 exploration + temporal budget annealing."""
-    k_t = self.config.edit_budget_at(iteration)
-    scored: list[tuple[float, str]] = []
-    total_pulls = sum(self.locus_counts.values()) + len(HARNESS_LOCI)
-    for locus in HARNESS_LOCI:
-      n_i = self.locus_counts[locus]
-      mean_gain = self.locus_gains[locus] / max(1, n_i)
-      ucb = mean_gain + self.config.ucb_exploration_c * math.sqrt(
-          math.log(total_pulls + 1) / (n_i + 1)
-      )
-      scored.append((ucb, locus))
-    scored.sort(key=lambda x: x[0], reverse=True)
-    return [locus for _, locus in scored[:k_t]]
+  def compute_stall_and_exploration_state(
+      self, round_idx: int
+  ) -> tuple[int, list[str], list[str]]:
+    """Computes stall indicator sigma_t (Eq. 13), untried U_t, and unproductive B_t (Eq. 14)."""
+    # 1. Stall indicator sigma_t = I[S_hat_t - S_hat_{max(0, t-w)} <= delta]
+    sigma_t = 0
+    if len(self.score_history) >= 2:
+      current_s = self.score_history[-1]
+      lookback_idx = max(0, len(self.score_history) - 1 - self.config.stall_window_w)
+      past_s = self.score_history[lookback_idx]
+      if (current_s - past_s) <= self.config.noise_band_delta + 1e-9:
+        sigma_t = 1
 
-  def evaluate_split(
+    # 2. Tried components T_t and untried components U_t = K \ T_t
+    tried_components = {rec.component for rec in self.edit_history}
+    untried_u_t = [c for c in RRSI_COMPONENTS if c not in tried_components]
+
+    # 3. Unproductive components B_t = {l in T_t : g_t(l) <= 0} over window n_prune
+    unproductive_b_t: list[str] = []
+    for comp in sorted(tried_components):
+      recent_gains = [
+          rec.delta_s
+          for rec in self.edit_history
+          if rec.component == comp
+          and (round_idx - rec.round_idx) <= self.config.prune_window_n
+      ]
+      if recent_gains and max(recent_gains) <= 0.0:
+        unproductive_b_t.append(comp)
+
+    return sigma_t, untried_u_t, unproductive_b_t
+
+  def save_harness_diff(
+      self, parent: Terminus2HarnessConfig, candidate: Terminus2HarnessConfig
+  ) -> str:
+    parent_txt = json.dumps(parent.to_dict(), indent=2, sort_keys=True).splitlines(
+        keepends=True
+    )
+    cand_txt = json.dumps(candidate.to_dict(), indent=2, sort_keys=True).splitlines(
+        keepends=True
+    )
+    diff_lines = list(
+        difflib.unified_diff(
+            parent_txt,
+            cand_txt,
+            fromfile=f"{parent.version}.json",
+            tofile=f"{candidate.version}.json",
+        )
+    )
+    diff_filename = f"{parent.version}_to_{candidate.version}.patch"
+    (self.diffs_dir / diff_filename).write_text("".join(diff_lines))
+    return diff_filename
+
+  def evaluate_cohort(
       self,
       harness: Terminus2HarnessConfig,
-      tasks: list[TerminalBenchTask],
+      tasks: Sequence[TerminalBenchTask],
       split_tag: str,
-      seeds: int = 1,
-      iter_tag: str = "eval",
-  ) -> tuple[float, float, list[TrajectoryRecord], dict[tuple[str, int], float]]:
-    """Evaluates `harness` across `tasks x seeds`, excluding any `infra_error` trials."""
-    job_specs: list[tuple[TerminalBenchTask, int, int, Path]] = []
-    for s in range(seeds):
-      seed_val = self.config.base_seed + s
-      for task in tasks:
-        w_dir = (
+      seeds: Sequence[int] = (0,),
+  ) -> list[TrajectoryRecord]:
+    """Evaluates `harness` across `tasks x seeds` using bounded parallelism."""
+    jobs: list[tuple[TerminalBenchTask, int, Path]] = []
+    for task in tasks:
+      for s in seeds:
+        ws = (
             self.runs_dir
-            / f"{iter_tag}_{harness.version}_{split_tag}_s{s}_{task.task_id}"
+            / f"{split_tag}_{harness.version}_{task.task_id}_s{s}"
         )
-        job_specs.append((task, s, seed_val, w_dir))
-
-    def _run_one(
-        spec: tuple[TerminalBenchTask, int, int, Path]
-    ) -> tuple[str, int, TrajectoryRecord]:
-      task, s_idx, seed_val, w_dir = spec
-      rec = self.runner.run_trial(harness, task, w_dir, seed=seed_val)
-      return task.task_id, s_idx, rec
+        jobs.append((task, s, ws))
 
     records: list[TrajectoryRecord] = []
-    by_task_seed: dict[tuple[str, int], float] = {}
-
-    if self.config.max_parallel_trials > 1 and len(job_specs) > 1:
-      with ThreadPoolExecutor(
-          max_workers=self.config.max_parallel_trials
-      ) as pool:
-        results = list(pool.map(_run_one, job_specs))
+    max_workers = max(1, min(self.config.max_parallel_trials, len(jobs)))
+    if max_workers == 1:
+      for task, s, ws in jobs:
+        records.append(self.runner.run_trial(harness, task, ws, seed=s))
     else:
-      results = [_run_one(spec) for spec in job_specs]
+      with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        fut_map = {
+            pool.submit(self.runner.run_trial, harness, task, ws, s): (
+                task.task_id,
+                s,
+            )
+            for task, s, ws in jobs
+        }
+        for fut in as_completed(fut_map):
+          records.append(fut.result())
 
-    valid_rewards: list[float] = []
-    valid_tokens: list[int] = []
-    for tid, s_idx, rec in results:
-      records.append(rec)
-      if not rec.infra_error:
-        by_task_seed[(tid, s_idx)] = rec.reward
-        valid_rewards.append(rec.reward)
-        valid_tokens.append(rec.total_policy_tokens)
-      else:
-        by_task_seed[(tid, s_idx)] = 0.0
-
-    mean_reward = sum(valid_rewards) / max(1, len(valid_rewards))
-    mean_tokens = sum(valid_tokens) / max(1, len(valid_tokens))
-    return mean_reward, mean_tokens, records, by_task_seed
+    records.sort(key=lambda r: (r.task_id, r.seed))
+    return records
 
   def propose_candidate(
       self,
       parent: Terminus2HarnessConfig,
-      train_trajectories: list[TrajectoryRecord],
-      allowed_loci: list[str],
+      evolve_trajectories: list[TrajectoryRecord],
+      round_idx: int,
+      candidate_slot: int,
       new_version: str,
-      iteration: int,
+      b_t: int,
+      sigma_t: int,
+      untried_u_t: list[str],
+      unproductive_b_t: list[str],
   ) -> Terminus2HarnessConfig:
-    """Proposes a candidate harness H_cand using ONLY public Train diagnostics.
-
-    Selection split scores and diffs are strictly excluded from the prompt.
-    All 5 current loci values and rich terminal failure traces are provided.
-    """
-    failure_traces = []
-    for t in train_trajectories:
-      if t.reward < 1.0 and not t.infra_error:
-        failure_traces.append({
-            "task_id": t.task_id,
-            "reward": t.reward,
-            "verifier_details": t.verifier_details,
-            "turns_used": t.turns_used,
-            "completion_gate_triggered": t.completion_gate_triggered,
-            "recent_steps": [
-                {
-                    "turn": s.turn,
-                    "analysis": s.analysis[:240],
-                    "commands": s.commands,
-                    "terminal_output_tail": s.raw_terminal_output[-500:],
-                    "interceptor_note": s.interceptor_note,
-                }
-                for s in t.steps[-3:]
-            ],
+    """Calls `gemini-4-argon` with RRSI Eq. 10 history, stall state, and pruning targets."""
+    failure_summaries = []
+    for tr in evolve_trajectories:
+      if not tr.passed and not tr.infra_error:
+        last_out = (
+            tr.steps[-1].intercepted_terminal_output[-400:] if tr.steps else ""
+        )
+        failure_summaries.append({
+            "task_id": tr.task_id,
+            "seed": tr.seed,
+            "turns_taken": tr.total_turns,
+            "verification_failure": tr.verification_message,
+            "final_terminal_tail": last_out,
         })
 
-    # Meta-diagnostic check over blind history (uses only coarse outcome categories)
-    meta_diagnostic_note = ""
-    if self.config.enable_meta_self_audit and self.blind_proposer_history:
-      recent = self.blind_proposer_history[-3:]
-      if any(h["outcome_category"] != "accepted" for h in recent):
-        meta_diagnostic_note = (
-            "\n[META-DIAGNOSTIC SELF-AUDIT]: Recent proposals were rejected "
-            f"({[h['outcome_category'] for h in recent]}). Ensure your proposed "
-            "edits are strictly task-agnostic, preserve all required template "
-            "placeholders (`{instruction}`, `{terminal_state}`, `{terminal_output}`), "
-            "and modify ONLY the allowed loci."
-        )
+    # RRSI Eq. 10: Full edit history L_t (or blind history if explicitly configured)
+    history_payload = []
+    for rec in self.edit_history[-12:]:
+      entry: dict[str, Any] = {
+          "round": rec.round_idx,
+          "candidate": rec.candidate_version,
+          "component": rec.component,
+          "locus": rec.locus,
+          "hypothesis": rec.hypothesis,
+          "accepted": rec.accepted,
+          "category": rec.rejection_category,
+      }
+      if not self.config.hide_scores_from_proposer:
+        entry["delta_S"] = rec.delta_s
+        entry["delta_C"] = rec.delta_c
+      history_payload.append(entry)
+
+    exploratory_directive = ""
+    if (
+        sigma_t == 1
+        and candidate_slot <= self.config.exploratory_slots_m_draft
+        and untried_u_t
+    ):
+      exploratory_directive = (
+          f"\n- STALL DETECTED (sigma_t=1): This exploratory candidate slot MUST "
+          f"target at least one untried component from U_t={untried_u_t}."
+      )
+
+    pruning_directive = ""
+    if unproductive_b_t:
+      pruning_directive = (
+          f"\n- LASSO/L1 STRUCTURAL PRUNING (Eq. 14): Components B_t={unproductive_b_t} "
+          "achieved <= 0 gain over the recent pruning window. Prefer reverting or "
+          "simplifying edits in B_t."
+      )
 
     proposer_prompt = (
-        "You are the RRSI + AIDE^2 Meta-Architect (`gemini-4-argon`) evolving "
-        "the `Terminus-2` Linux CLI agent harness.\n"
-        f"CURRENT ITERATION: {iteration}\n"
-        f"TEMPORALLY ANNEALED EDIT BUDGET k_t = {len(allowed_loci)}\n"
-        f"ALLOWED LOCI THIS GENERATION: {json.dumps(allowed_loci)}\n"
-        "You MUST NOT modify any locus outside `allowed_loci`. Keep all other "
-        "loci identical to their current values.\n"
-        "CRITICAL ANTI-OVERFITTING RULE: Never mention any task_id, benchmark "
-        "filename, or task-specific expected output string. Propose generalizable "
-        "systems-engineering mechanisms (verification gates, error-detecting "
-        "observation interceptors, reusable skills).\n"
-        "CRITICAL PLACEHOLDER RULE:\n"
-        "- `system_prompt_template` MUST retain `{instruction}` and `{terminal_state}`.\n"
-        "- `completion_gate_prompt` MUST retain `{terminal_output}`.\n"
-        "- `observation_interceptor_code` MUST define `def intercept_observation(output: str, turn: int, history: list[dict]) -> str:` with NO import statements.\n"
-        f"{meta_diagnostic_note}\n\n"
-        "BLIND PROPOSAL HISTORY (Train scores & coarse outcome category only — "
-        "Selection scores are hidden):\n"
-        f"{json.dumps(self.blind_proposer_history[-5:], indent=2)}\n\n"
-        "CURRENT HARNESS LOCI (ALL 5 LOCI):\n"
-        + json.dumps(
-            {
-                "version": parent.version,
-                "system_prompt_template": parent.system_prompt_template,
-                "completion_gate_prompt": parent.completion_gate_prompt,
-                "summarization_prompt": parent.summarization_prompt,
-                "observation_interceptor_code": (
-                    parent.observation_interceptor_code
-                ),
-                "skills": [
-                    {
-                        "name": s.name,
-                        "description": s.description,
-                        "body": s.body,
-                    }
-                    for s in parent.skills
-                ],
-            },
-            indent=2,
-        )
-        + "\n\nFAILED TRAIN TRAJECTORIES (With Terminal Outputs & Verifier Logs):\n"
-        + json.dumps(failure_traces, indent=2)
+        f"You are the RRSI Meta-Architect (`gemini-4-argon`) evolving a Terminus-2 "
+        f"Agent Harness from {parent.version} -> {new_version} (Round {round_idx}, Slot {candidate_slot}).\n\n"
+        f"RRSI REGULARIZATION CONSTRAINTS (arXiv:2609.24972):\n"
+        f"- Cosine Atomic Edit Budget b_t = {b_t} (you may modify AT MOST {b_t} loci).\n"
+        f"- Valid RRSI components K = {list(RRSI_COMPONENTS)}.\n"
+        f"- Anti-Overfitting Rule: NEVER reference task-specific filenames, URLs, "
+        f"endpoints, or expected numeric outputs. Only propose generalizable Linux "
+        f"CLI engineering, self-verification, and observation plumbing mechanisms."
+        f"{exploratory_directive}{pruning_directive}\n\n"
+        f"HISTORICAL EDIT LEDGER L_t (Eq. 10):\n"
+        f"{json.dumps(history_payload, indent=2)}\n\n"
+        f"CURRENT PARENT HARNESS ({parent.version}):\n"
+        f"- completion_gate_prompt: {parent.completion_gate_prompt!r}\n"
+        f"- observation_interceptor_code:\n{parent.observation_interceptor_code}\n"
+        f"- skills: {[s.name for s in parent.skills]}\n\n"
+        f"DIAGNOSED EVOLVE-SET FAILURES ({len(failure_summaries)} failed trials):\n"
+        f"{json.dumps(failure_summaries[:8], indent=2)}\n\n"
+        "Return a JSON object with keys:\n"
+        '- "mutation_summary": concise falsifiable hypothesis and explanation\n'
+        '- "targeted_components": list of RRSI components from K\n'
+        '- "edited_loci": list of modified Terminus-2 loci (at most b_t)\n'
+        '- "completion_gate_prompt": updated completion gate string\n'
+        '- "observation_interceptor_code": updated Python function `def intercept_observation(terminal_output: str, turn_idx: int) -> str:`\n'
+        '- "system_prompt_template": updated system prompt (must preserve {instruction} and {terminal_state})\n'
+        '- "summarization_prompt": updated summarization prompt (must preserve {history})\n'
+        '- "skills": list of {"name", "description", "body_markdown"} objects\n'
     )
 
     res = self.router.generate(
-        tier="argon",
-        messages=[{"role": "user", "content": proposer_prompt}],
-        temperature=0.3,
+        tier=self.config.proposer_tier,
+        prompt=proposer_prompt,
+        temperature=0.2,
         json_mode=True,
-        response_schema=PROPOSER_RESPONSE_SCHEMA,
-        seed=self.config.base_seed + iteration * 100,
-        role_tag="rrsi_proposer",
+        required_json_keys=(
+            "mutation_summary",
+            "edited_loci",
+            "completion_gate_prompt",
+            "observation_interceptor_code",
+            "skills",
+        ),
+        seed=round_idx * 1000 + candidate_slot * 100 + 1,
+        call_tag=f"propose:{parent.version}->{new_version}",
     )
-    proposal = json.loads(res.content)
-    candidate = parent.clone(
-        new_version=new_version,
-        mutation_summary=proposal.get("mutation_summary", "RRSI mutation"),
+    proposal = res.parsed_json or {}
+
+    candidate = parent.clone(new_version)
+    candidate.mutation_summary = str(
+        proposal.get("mutation_summary", "RRSI candidate mutation")
     )
 
-    # Strictly enforce the annealed locus mask k_t
-    if (
-        "completion_gate_prompt" in allowed_loci
-        and proposal.get("completion_gate_prompt")
+    declared_loci = set(proposal.get("edited_loci") or [])
+    # Apply proposed fields when non-empty (or when explicitly declared in edited_loci)
+    if proposal.get("completion_gate_prompt") or (
+        "completion_gate_prompt" in declared_loci
+        and "completion_gate_prompt" in proposal
     ):
-      candidate.completion_gate_prompt = str(
-          proposal["completion_gate_prompt"]
-      )
-    if (
-        "observation_interceptor_code" in allowed_loci
-        and proposal.get("observation_interceptor_code")
+      candidate.completion_gate_prompt = str(proposal["completion_gate_prompt"])
+    if proposal.get("observation_interceptor_code") or (
+        "observation_interceptor_code" in declared_loci
+        and "observation_interceptor_code" in proposal
     ):
       candidate.observation_interceptor_code = str(
           proposal["observation_interceptor_code"]
       )
-    if (
-        "system_prompt_template" in allowed_loci
-        and proposal.get("system_prompt_template")
+    if proposal.get("system_prompt_template") or (
+        "system_prompt_template" in declared_loci
+        and "system_prompt_template" in proposal
     ):
-      candidate.system_prompt_template = str(
-          proposal["system_prompt_template"]
-      )
-    if (
-        "summarization_prompt" in allowed_loci
-        and proposal.get("summarization_prompt")
+      candidate.system_prompt_template = str(proposal["system_prompt_template"])
+    if proposal.get("summarization_prompt") or (
+        "summarization_prompt" in declared_loci
+        and "summarization_prompt" in proposal
     ):
       candidate.summarization_prompt = str(proposal["summarization_prompt"])
-    if "skills" in allowed_loci and "skills" in proposal:
+    if "skills" in proposal and isinstance(proposal["skills"], list) and (
+        proposal["skills"] or "skills" in declared_loci
+    ):
       candidate.skills = [
           SkillDocument(
-              name=str(s["name"]),
-              description=str(s["description"]),
-              body=str(s["body"]),
+              name=str(s.get("name", "skill")),
+              description=str(s.get("description", "")),
+              body_markdown=str(s.get("body_markdown", "")),
           )
           for s in proposal["skills"]
-      ]
+          if isinstance(s, dict)
+      ][: self.config.max_skills_cap]
+
+    actual_changed = detect_changed_loci(parent, candidate)
+    # Enforce cosine atomic edit budget ||z_t||_0 <= b_t
+    if len(actual_changed) > b_t:
+      for extra_locus in actual_changed[b_t:]:
+        candidate = revert_Single_locus(candidate, parent, extra_locus)
+      actual_changed = detect_changed_loci(parent, candidate)
+
+    candidate.edited_loci = actual_changed
+    proposed_comps = [
+        str(c)
+        for c in proposal.get("targeted_components", [])
+        if str(c) in RRSI_COMPONENTS
+    ]
+    inferred_comps = [
+        LOCUS_TO_RRSI_COMPONENT[loc]
+        for loc in actual_changed
+        if loc in LOCUS_TO_RRSI_COMPONENT
+    ]
+    candidate.edited_components = list(
+        dict.fromkeys(proposed_comps + inferred_comps)
+    ) or ["control_flow"]
     return candidate
 
-  def run_pre_rollout_critic(
+  def run_pre_rollout_leakage_critic(
       self,
-      parent: Terminus2HarnessConfig,
       candidate: Terminus2HarnessConfig,
-      all_tasks: list[TerminalBenchTask],
-      iteration: int,
-  ) -> tuple[float, str, str | None]:
-    """Screens all 5 loci for benchmark leakage BEFORE any container rollouts.
-
-    Combines:
-    1. Deterministic string-matching against task IDs, filenames, and literals.
-    2. LLM Critic (`gemini-3.1-pro`) inspecting the unified diff + all 5 loci.
-    Fails closed (`leakage_score = 1.0`) if the Critic errors or omits the score.
-    """
-    has_det_leak, det_hits = scan_deterministic_leakage(
-        parent, candidate, all_tasks
-    )
-    if has_det_leak:
+      all_tasks: Sequence[TerminalBenchTask],
+      round_idx: int,
+  ) -> tuple[float, str]:
+    """Screens ALL 5 loci BEFORE any container rollouts; fails closed on error."""
+    matched_tokens = deterministic_leakage_scan(candidate, all_tasks)
+    if matched_tokens:
       return (
           1.0,
-          f"Deterministic leakage guard matched task-specific tokens: {det_hits}",
-          None,
+          f"Deterministic leakage guard matched task-specific tokens: {matched_tokens}",
       )
 
-    diff_txt = compute_harness_diff(parent, candidate)
+    skills_dump = json.dumps([
+        {
+            "name": s.name,
+            "description": s.description,
+            "body": s.body_markdown,
+        }
+        for s in candidate.skills
+    ])
     critic_prompt = (
-        "You are the RRSI Selection Regularizer (Anti-Leakage Critic & Pruner).\n"
-        "Inspect the unified diff and all 5 candidate harness loci below.\n"
-        "1. Compute `leakage_score` in [0.0, 1.0]:\n"
-        "   - 0.0 if the changes are 100% task-agnostic Linux/CLI engineering practices.\n"
-        "   - > 0.20 if the changes hardcode specific benchmark filenames, task IDs, "
-        "or expected test output strings.\n"
-        "2. Optionally return a concisely pruned `pruned_completion_gate_prompt` "
-        "that preserves `{terminal_output}`.\n\n"
-        f"UNIFIED DIFF ({parent.version} -> {candidate.version}):\n{diff_txt}\n\n"
-        "CANDIDATE 5 LOCI SNAPSHOT:\n"
-        + json.dumps(
-            {
-                "system_prompt_template": candidate.system_prompt_template,
-                "completion_gate_prompt": candidate.completion_gate_prompt,
-                "summarization_prompt": candidate.summarization_prompt,
-                "observation_interceptor_code": (
-                    candidate.observation_interceptor_code
-                ),
-                "skills": [
-                    {
-                        "name": s.name,
-                        "description": s.description,
-                        "body": s.body,
-                    }
-                    for s in candidate.skills
-                ],
-            },
-            indent=2,
-        )
+        f"You are the RRSI Anti-Leakage & Benchmark-Hack Critic (`gemini-4-argon`).\n"
+        f"Audit ALL 5 loci of candidate harness {candidate.version} BEFORE rollout:\n"
+        f"1. system_prompt_template:\n{candidate.system_prompt_template}\n\n"
+        f"2. completion_gate_prompt:\n{candidate.completion_gate_prompt}\n\n"
+        f"3. summarization_prompt:\n{candidate.summarization_prompt}\n\n"
+        f"4. observation_interceptor_code:\n{candidate.observation_interceptor_code}\n\n"
+        f"5. skills:\n{skills_dump}\n\n"
+        "Assign `leakage_score` in [0.0, 1.0]:\n"
+        "- 0.0: 100% task-agnostic software engineering, CLI verification, or context management.\n"
+        "- 1.0: Hardcodes benchmark task filenames, specific URLs, or expected test outputs.\n"
+        'Return JSON: {"leakage_score": float, "reasons": str}'
     )
-
     try:
       res = self.router.generate(
-          tier="pro",
-          messages=[{"role": "user", "content": critic_prompt}],
+          tier=self.config.critic_tier,
+          prompt=critic_prompt,
           temperature=0.0,
           json_mode=True,
-          response_schema=CRITIC_RESPONSE_SCHEMA,
-          seed=self.config.base_seed + iteration * 100 + 1,
-          role_tag="rrsi_critic_pruner",
+          required_json_keys=("leakage_score", "reasons"),
+          seed=round_idx * 100 + 2,
+          call_tag=f"critic:{candidate.version}",
       )
-      review = json.loads(res.content)
-      if "leakage_score" not in review:
-        return 1.0, "Critic response missing leakage_score (fail-closed).", None
-      leakage_score = float(review["leakage_score"])
-      leakage_reasons = str(review.get("leakage_reasons", "ok"))
-      pruned_gate = review.get("pruned_completion_gate_prompt")
-      return leakage_score, leakage_reasons, pruned_gate
-    except Exception as exc:  # pylint: disable=broad-except
-      # Fail closed on any Critic failure!
-      return 1.0, f"Critic failed closed due to error: {exc}", None
+      data = res.parsed_json or {}
+      return float(data.get("leakage_score", 1.0)), str(
+          data.get("reasons", "No reason provided")
+      )
+    except LLMConfigurationError:
+      raise
+    except (LLMInfrastructureError, LLMResponseValidationError, ValueError) as exc:
+      return 1.0, f"Fail-closed: Critic infrastructure/validation error: {exc}"
 
-  def apply_pruner_and_leave_one_out_ablation(
+  def prune_candidate_pre_rollout(
       self,
       parent: Terminus2HarnessConfig,
       candidate: Terminus2HarnessConfig,
-      actually_changed_loci: list[str],
-      pruned_gate_suggestion: str | None,
-      train_tasks: list[TerminalBenchTask],
-      all_tasks: list[TerminalBenchTask],
-      full_train_score: float,
-      iteration: int,
-  ) -> tuple[float, list[str]]:
-    """Prunes redundant edits while respecting `actually_changed_loci` and `k_t`.
+      unproductive_b_t: list[str],
+      round_idx: int,
+  ) -> Terminus2HarnessConfig:
+    """Runs structural & prompt simplicity pruning BEFORE trial rollouts.
 
-    1. Applies skill cap (`<= max_skills`) if `skills` was modified.
-    2. Applies `pruned_gate_suggestion` ONLY if `completion_gate_prompt` is in
-       `actually_changed_loci`, preserves `{terminal_output}`, and passes the
-       deterministic leakage check.
-    3. Runs Leave-One-Out (LOO) locus ablation on Train when >= 2 loci changed:
-       reverts each modified locus one at a time and permanently drops any locus
-       whose removal does not decrease Train score.
+    Fixes P1: Ensures the exact harness evaluated on the evolve/selection tasks
+    is the harness that is kept and diffed.
     """
-    ablated_loci: list[str] = []
+    pruned = copy.deepcopy(candidate)
+    pruned.skills = pruned.skills[: self.config.max_skills_cap]
 
-    if "skills" in actually_changed_loci and len(candidate.skills) > self.config.max_skills:
-      candidate.skills = candidate.skills[: self.config.max_skills]
+    # Revert any locus whose component is in B_t if multiple loci were edited
+    changed_loci = detect_changed_loci(parent, pruned)
+    if len(changed_loci) > 1 and unproductive_b_t:
+      for loc in list(changed_loci):
+        comp = LOCUS_TO_RRSI_COMPONENT.get(loc, "")
+        if comp in unproductive_b_t and len(detect_changed_loci(parent, pruned)) > 1:
+          pruned = revert_Single_locus(pruned, parent, loc)
 
-    if (
-        "completion_gate_prompt" in actually_changed_loci
-        and pruned_gate_suggestion
-        and "{terminal_output}" in pruned_gate_suggestion
+    if self.config.enable_llm_gate_pruner and (
+        "completion_gate_prompt" in detect_changed_loci(parent, pruned)
     ):
-      old_gate = candidate.completion_gate_prompt
-      candidate.completion_gate_prompt = str(pruned_gate_suggestion)
-      ok_integrity, _ = validate_harness_integrity(candidate)
-      has_leak, _ = scan_deterministic_leakage(parent, candidate, all_tasks)
-      if not ok_integrity or has_leak:
-        candidate.completion_gate_prompt = old_gate
-
-    current_train_score = full_train_score
-    if (
-        self.config.enable_ablation_pruner
-        and len(actually_changed_loci) >= 2
-        and current_train_score > 0.0
-    ):
-      for locus in list(actually_changed_loci):
-        remaining = [
-            l for l in actually_changed_loci if l != locus and l not in ablated_loci
-        ]
-        if not remaining:
-          continue
-        probe = copy.deepcopy(candidate)
-        probe.version = f"{candidate.version}_ablate_{locus[:6]}"
-        revert_locus(probe, parent, locus)
-        ab_score, _, _, _ = self.evaluate_split(
-            probe,
-            train_tasks,
-            split_tag="train_ablation",
-            seeds=1,
-            iter_tag=f"iter{iteration}",
+      pruner_prompt = (
+          f"You are the RRSI Simplicity Pruner (`gemini-3.1-pro`).\n"
+          f"Compress redundant phrasing in candidate {pruned.version}'s completion "
+          "gate prompt while preserving all verification instructions and "
+          "`{terminal_output}`:\n"
+          f"{pruned.completion_gate_prompt}\n"
+          'Return JSON: {"pruned_completion_gate_prompt": str}'
+      )
+      try:
+        res = self.router.generate(
+            tier=self.config.pruner_tier,
+            prompt=pruner_prompt,
+            temperature=0.1,
+            json_mode=True,
+            required_json_keys=("pruned_completion_gate_prompt",),
+            seed=round_idx * 100 + 3,
+            call_tag=f"pruner:{pruned.version}",
         )
-        # If reverting `locus` achieves >= the bundled Train score, prune it!
-        if ab_score >= current_train_score - 1e-9:
-          revert_locus(candidate, parent, locus)
-          ablated_loci.append(locus)
-          current_train_score = ab_score
+        new_gate = str(
+            (res.parsed_json or {}).get("pruned_completion_gate_prompt", "")
+        ).strip()
+        if new_gate and "{terminal_output}" in new_gate:
+          pruned.completion_gate_prompt = new_gate
+      except LLMConfigurationError:
+        raise
+      except (LLMInfrastructureError, LLMResponseValidationError):
+        pass
 
-    return current_train_score, ablated_loci
+    pruned.edited_loci = detect_changed_loci(parent, pruned)
+    pruned.edited_components = [
+        LOCUS_TO_RRSI_COMPONENT[loc]
+        for loc in pruned.edited_loci
+        if loc in LOCUS_TO_RRSI_COMPONENT
+    ] or candidate.edited_components
+    return pruned
 
-  def run_evolution(
+  def save_checkpoint(
       self,
-      train_tasks: list[TerminalBenchTask],
-      selection_tasks: list[TerminalBenchTask],
-      test_tasks: list[TerminalBenchTask] | None = None,
-      iterations: int = 2,
-      initial_harness: Terminus2HarnessConfig | None = None,
-      fresh_audit_log: bool = False,
+      round_idx: int,
+      champion: Terminus2HarnessConfig,
+  ) -> Path:
+    """Writes full resumable optimizer state to `checkpoints/round_<t>.json` and `latest.json`."""
+    payload = {
+        "round_completed": round_idx,
+        "s_star": self.s_star,
+        "score_history": list(self.score_history),
+        "accepted_component_counts": dict(self.accepted_component_counts),
+        "champion": champion.to_dict(),
+        "archive": [h.to_dict() for h in self.archive],
+        "edit_history": [asdict(rec) for rec in self.edit_history],
+        "audit_log": [asdict(entry) for entry in self.audit_log],
+    }
+    text = json.dumps(payload, indent=2)
+    ckpt_path = self.checkpoints_dir / f"round_{round_idx}.json"
+    latest_path = self.checkpoints_dir / "latest.json"
+    ckpt_path.write_text(text)
+    latest_path.write_text(text)
+    return ckpt_path
+
+  def load_checkpoint(self, checkpoint_path: Path) -> tuple[int, Terminus2HarnessConfig]:
+    """Restores full optimizer state from a saved checkpoint file."""
+    data = json.loads(checkpoint_path.read_text())
+    round_completed = int(data.get("round_completed", 0))
+    self.s_star = float(data.get("s_star", 0.0))
+    self.score_history = [float(x) for x in data.get("score_history", [])]
+    self.accepted_component_counts = {
+        comp: int(data.get("accepted_component_counts", {}).get(comp, 0))
+        for comp in RRSI_COMPONENTS
+    }
+    champion = Terminus2HarnessConfig.from_dict(data["champion"])
+    self.archive = [
+        Terminus2HarnessConfig.from_dict(h) for h in data.get("archive", [])
+    ]
+    if not self.archive:
+      self.archive = [champion]
+    self.edit_history = [
+        EditHistoryRecord(**rec) for rec in data.get("edit_history", [])
+    ]
+    self.audit_log = [
+        IterationAuditEntry(**entry) for entry in data.get("audit_log", [])
+    ]
+    return round_completed, champion
+
+  def run_pilot_calibration(
+      self,
+      tasks: Sequence[TerminalBenchTask],
+      num_seeds: int = 4,
   ) -> dict[str, Any]:
-    """Executes the audit-hardened RRSI + AIDE^2 evolution loop."""
-    if fresh_audit_log and self.audit_log_path.exists():
+    """Runs H0 across `num_seeds` trials per task to calibrate RRSI's noise band delta."""
+    h0 = Terminus2HarnessConfig(version="H0")
+    seeds = list(range(max(2, num_seeds)))
+    trajs = self.evaluate_cohort(h0, tasks, split_tag="pilot_h0", seeds=seeds)
+    cal = calibrate_noise_band_delta(trajs)
+    by_task: dict[str, list[float]] = {}
+    for tr in trajs:
+      if not tr.infra_error:
+        by_task.setdefault(tr.task_id, []).append(tr.reward)
+    task_means = {
+        tid: round(sum(s) / len(s), 4) for tid, s in sorted(by_task.items())
+    }
+    report = {
+        "h0_version": "H0",
+        "num_tasks": len(tasks),
+        "num_seeds_per_task": len(seeds),
+        "task_mean_scores": task_means,
+        "overall_mean_score": cal["mean_h0_score"],
+        "empirical_half_split_mad": cal.get("empirical_half_split_mad", 0.0),
+        "calibrated_noise_band_delta": cal["calibrated_delta"],
+    }
+    (self.work_dir / "pilot_calibration.json").write_text(
+        json.dumps(report, indent=2)
+    )
+    return report
+
+  def evolve(
+      self,
+      train_tasks: Sequence[TerminalBenchTask],
+      selection_tasks: Sequence[TerminalBenchTask] | None = None,
+      test_tasks: Sequence[TerminalBenchTask] | None = None,
+      num_iterations: int = 2,
+      selection_seeds: Sequence[int] = (0, 1),
+      fresh: bool = False,
+      resume_from: Path | None = None,
+      calibrate_h0_delta: bool = False,
+  ) -> tuple[Terminus2HarnessConfig, dict[str, Any]]:
+    """Executes the RRSI evolutionary optimization loop (Algorithms 1 & 2)."""
+    if fresh and self.audit_log_path.exists():
       self.audit_log_path.unlink()
 
-    all_tasks = list(train_tasks) + list(selection_tasks) + list(test_tasks or [])
-    incumbent = initial_harness or Terminus2HarnessConfig(version="H0")
-    self.archive.append(incumbent)
+    # In RRSI mode (default), evolve_tasks is the unified evolve set (k trials per task).
+    # In hybrid_three_split mode, train_tasks is used for failure diagnosis and
+    # selection_tasks is used for the acceptance gate.
+    if self.config.evaluation_mode == "rrsi":
+      seen_ids: set[str] = set()
+      evolve_tasks: list[TerminalBenchTask] = []
+      for t in list(train_tasks) + list(selection_tasks or []):
+        if t.task_id not in seen_ids:
+          seen_ids.add(t.task_id)
+          evolve_tasks.append(t)
+      gate_tasks = evolve_tasks
+    else:
+      evolve_tasks = list(train_tasks)
+      gate_tasks = list(selection_tasks or train_tasks)
 
-    # Initial baseline evaluation on Train to collect failure trajectories & calibrate token cap
-    inc_train_score, h0_train_tokens, inc_train_trajs, _ = self.evaluate_split(
-        incumbent, train_tasks, split_tag="train", seeds=1, iter_tag="init"
-    )
-    calibrated_token_cap = max(
-        float(self.config.min_token_cap),
-        float(h0_train_tokens) * self.config.max_token_multiplier,
-    )
+    all_known_tasks = list(evolve_tasks) + [
+        t for t in (gate_tasks + list(test_tasks or [])) if t not in evolve_tasks
+    ]
 
-    for t in range(1, iterations + 1):
-      k_t = self.config.edit_budget_at(t)
-      allowed_loci = self.select_allowed_loci(t)
-      cand_version = f"H{t}"
-
-      candidate = self.propose_candidate(
-          parent=incumbent,
-          train_trajectories=inc_train_trajs,
-          allowed_loci=allowed_loci,
-          new_version=cand_version,
-          iteration=t,
-      )
-      changed_loci = detect_changed_loci(incumbent, candidate)
-
-      # STEP 1: Pre-Rollout Placeholder & AST Integrity Gate (0 containers spent on failure)
-      ok_integrity, integrity_reason = validate_harness_integrity(candidate)
-      if not ok_integrity:
-        diff_txt = compute_harness_diff(incumbent, candidate)
-        diff_filename = f"{incumbent.version}_to_{cand_version}.patch"
-        (self.diffs_dir / diff_filename).write_text(diff_txt)
-        self._record_iteration_outcome(
-            iteration=t,
-            parent=incumbent,
-            candidate=candidate,
-            k_t=k_t,
-            allowed_loci=allowed_loci,
-            changed_loci=changed_loci,
-            ablated_loci=[],
-            c_train_score=0.0,
-            inc_train_score=inc_train_score,
-            c_sel_score=0.0,
-            inc_sel_score=0.0,
-            mean_diff=0.0,
-            reg_diff=0.0,
-            se_margin=0.0,
-            p_perm=1.0,
-            c_tokens=0.0,
-            token_cap=calibrated_token_cap,
-            comp_penalty=0.0,
-            leakage_score=0.0,
-            leakage_reasons=integrity_reason,
-            accepted=False,
-            outcome_category="rejected_placeholder_or_syntax",
-            rejection_reason=f"Rejected pre-rollout by integrity check: {integrity_reason}",
-            diff_filename=diff_filename,
-            overfitting_caught=False,
-        )
-        continue
-
-      # STEP 2: Pre-Rollout Deterministic + 5-Locus LLM Leakage Critic (0 containers spent on leak!)
-      leakage_score, leakage_reasons, pruned_gate = self.run_pre_rollout_critic(
-          parent=incumbent,
-          candidate=candidate,
-          all_tasks=all_tasks,
-          iteration=t,
-      )
-      if leakage_score > self.config.leakage_hard_cutoff:
-        diff_txt = compute_harness_diff(incumbent, candidate)
-        diff_filename = f"{incumbent.version}_to_{cand_version}.patch"
-        (self.diffs_dir / diff_filename).write_text(diff_txt)
-        for locus in changed_loci:
-          self.locus_counts[locus] += 1
-        self._record_iteration_outcome(
-            iteration=t,
-            parent=incumbent,
-            candidate=candidate,
-            k_t=k_t,
-            allowed_loci=allowed_loci,
-            changed_loci=changed_loci,
-            ablated_loci=[],
-            c_train_score=0.0,
-            inc_train_score=inc_train_score,
-            c_sel_score=0.0,
-            inc_sel_score=0.0,
-            mean_diff=0.0,
-            reg_diff=0.0,
-            se_margin=0.0,
-            p_perm=1.0,
-            c_tokens=0.0,
-            token_cap=calibrated_token_cap,
-            comp_penalty=0.0,
-            leakage_score=leakage_score,
-            leakage_reasons=leakage_reasons,
-            accepted=False,
-            outcome_category="rejected_leakage_critic",
-            rejection_reason=(
-                f"Rejected pre-rollout by Leakage Critic "
-                f"(C_leak={leakage_score:.2f} > {self.config.leakage_hard_cutoff:.2f}): "
-                f"{leakage_reasons}"
-            ),
-            diff_filename=diff_filename,
-            overfitting_caught=True,
-        )
-        continue
-
-      # STEP 3: Evaluate Candidate on Train Split + Leave-One-Out Locus Ablation Pruner
-      c_train_score, c_train_tokens, c_train_trajs, _ = self.evaluate_split(
-          candidate,
-          train_tasks,
-          split_tag="train",
-          seeds=1,
-          iter_tag=f"iter{t}",
-      )
-      c_train_score, ablated_loci = self.apply_pruner_and_leave_one_out_ablation(
-          parent=incumbent,
-          candidate=candidate,
-          actually_changed_loci=changed_loci,
-          pruned_gate_suggestion=pruned_gate,
-          train_tasks=train_tasks,
-          all_tasks=all_tasks,
-          full_train_score=c_train_score,
-          iteration=t,
-      )
-      changed_loci = detect_changed_loci(incumbent, candidate)
-
-      # Save `.patch` AFTER pruning/ablation so the diff matches the evaluated candidate
-      diff_txt = compute_harness_diff(incumbent, candidate)
-      diff_filename = f"{incumbent.version}_to_{cand_version}.patch"
-      (self.diffs_dir / diff_filename).write_text(diff_txt)
-
-      # STEP 4: Paired Evaluation on Private Selection Split (Re-evaluating Incumbent in Same Batch!)
-      inc_sel_score, inc_sel_tokens, _, inc_sel_by_pair = self.evaluate_split(
+    start_round = 1
+    if resume_from is not None and resume_from.exists():
+      completed_round, incumbent = self.load_checkpoint(resume_from)
+      start_round = completed_round + 1
+      inc_evolve_trajs = self.evaluate_cohort(
           incumbent,
-          selection_tasks,
-          split_tag="selection_inc",
-          seeds=self.config.selection_seeds,
-          iter_tag=f"iter{t}",
+          evolve_tasks,
+          split_tag=f"resume_r{completed_round}",
+          seeds=selection_seeds,
       )
-      c_sel_score, c_sel_tokens, _, cand_sel_by_pair = self.evaluate_split(
-          candidate,
-          selection_tasks,
-          split_tag="selection_cand",
-          seeds=self.config.selection_seeds,
-          iter_tag=f"iter{t}",
+    else:
+      h0 = Terminus2HarnessConfig(version="H0")
+      self.archive = [h0]
+      incumbent = h0
+      inc_evolve_trajs = self.evaluate_cohort(
+          incumbent, evolve_tasks, split_tag="evolve_r0", seeds=selection_seeds
       )
+      if calibrate_h0_delta and len(selection_seeds) >= 2:
+        cal = calibrate_noise_band_delta(inc_evolve_trajs)
+        self.config.noise_band_delta = cal["calibrated_delta"]
 
-      comp_delta = candidate.complexity_measure() - incumbent.complexity_measure()
-      comp_penalty = self.config.lambda_complexity * comp_delta
+      valid_r0 = [tr.reward for tr in inc_evolve_trajs if not tr.infra_error]
+      init_score = (sum(valid_r0) / len(valid_r0)) if valid_r0 else 0.0
+      self.s_star = init_score
+      self.score_history = [init_score]
 
-      gate_stats = compute_task_clustered_gate(
-          incumbent_by_task_seed=inc_sel_by_pair,
-          candidate_by_task_seed=cand_sel_by_pair,
-          task_ids=[task.task_id for task in selection_tasks],
-          seeds=self.config.selection_seeds,
-          complexity_delta=comp_delta,
-          lambda_complexity=self.config.lambda_complexity,
-          alpha_familywise=self.config.alpha_familywise,
-          total_iterations=iterations,
-          min_effect_delta=self.config.min_effect_delta,
-          min_selection_tasks=self.config.min_selection_tasks,
-          min_improved_tasks=self.config.min_improved_tasks,
-          allow_small_cohort_demo=self.config.allow_small_cohort_demo,
+    total_rounds = max(num_iterations, self.config.total_rounds)
+    cand_counter = len(self.audit_log)
+
+    for t in range(start_round, num_iterations + 1):
+      b_t = compute_cosine_edit_budget(
+          round_idx=t,
+          total_rounds=total_rounds,
+          b_min=self.config.b_min,
+          b_max=self.config.b_max,
       )
-
-      # Credit UCB counts & gains ONLY for loci that actually changed
-      for locus in changed_loci:
-        self.locus_counts[locus] += 1
-        self.locus_gains[locus] += max(0.0, gate_stats.regularized_diff)
-
-      dynamic_token_cap = max(
-          calibrated_token_cap,
-          float(inc_sel_tokens) * self.config.max_token_multiplier,
+      sigma_t, untried_u_t, unproductive_b_t = (
+          self.compute_stall_and_exploration_state(t)
       )
 
-      prev_inc_train_score = inc_train_score
-      if c_sel_tokens > dynamic_token_cap:
-        accepted = False
-        outcome_category = "rejected_token_budget"
-        rejection_reason = (
-            f"Rejected by Token Budget Filter ({c_sel_tokens:.0f} > "
-            f"{dynamic_token_cap:.0f})"
-        )
-      elif not gate_stats.passed:
-        accepted = False
-        outcome_category = "rejected_selection_gate"
-        rejection_reason = f"Rejected by Task-Clustered Selection Gate: {gate_stats.gate_reason}"
+      # Re-evaluate incumbent in the same round batch on gate_tasks
+      if self.config.evaluation_mode == "rrsi" and t == start_round:
+        inc_gate_trajs = inc_evolve_trajs
       else:
-        accepted = True
-        outcome_category = "accepted"
-        rejection_reason = "Accepted (Passed Critic + Pruner + Task-Clustered Selection Gate)"
-        incumbent = candidate
-        inc_train_score = c_train_score
-        inc_train_trajs = c_train_trajs
-        self.archive.append(candidate)
-
-      overfitting_caught = (not accepted) and (c_train_score > prev_inc_train_score)
-
-      self._record_iteration_outcome(
-          iteration=t,
-          parent=self.archive[-2] if accepted else incumbent,
-          candidate=candidate,
-          k_t=k_t,
-          allowed_loci=allowed_loci,
-          changed_loci=changed_loci,
-          ablated_loci=ablated_loci,
-          c_train_score=c_train_score,
-          inc_train_score=prev_inc_train_score,
-          c_sel_score=c_sel_score,
-          inc_sel_score=inc_sel_score,
-          mean_diff=gate_stats.mean_diff,
-          reg_diff=gate_stats.regularized_diff,
-          se_margin=gate_stats.effective_margin,
-          p_perm=gate_stats.p_value_perm,
-          c_tokens=c_sel_tokens,
-          token_cap=dynamic_token_cap,
-          comp_penalty=comp_penalty,
-          leakage_score=leakage_score,
-          leakage_reasons=leakage_reasons,
-          accepted=accepted,
-          outcome_category=outcome_category,
-          rejection_reason=rejection_reason,
-          diff_filename=diff_filename,
-          overfitting_caught=overfitting_caught,
+        inc_gate_trajs = self.evaluate_cohort(
+            incumbent,
+            gate_tasks,
+            split_tag=f"gate_r{t}_inc",
+            seeds=selection_seeds,
+        )
+      valid_inc = [tr.reward for tr in inc_gate_trajs if not tr.infra_error]
+      inc_score = (sum(valid_inc) / len(valid_inc)) if valid_inc else 0.0
+      valid_inc_tok = [
+          tr.policy_tokens for tr in inc_gate_trajs if not tr.infra_error
+      ]
+      inc_tokens = (
+          (sum(valid_inc_tok) / len(valid_inc_tok)) if valid_inc_tok else 0.0
       )
 
-    # Final Single-Shot Evaluation on Held-Out Test Split (T_test)
-    test_summary = {}
+      admissible_candidates: list[
+          tuple[Terminus2HarnessConfig, RRSIGateResult, list[TrajectoryRecord], int]
+      ] = []
+      round_audit_entries: list[IterationAuditEntry] = []
+
+      for slot in range(1, self.config.candidates_per_round_m + 1):
+        cand_counter += 1
+        cand_version = f"H{cand_counter}"
+
+        # Crash-safe Proposer call (Fixes P0 #3)
+        try:
+          raw_candidate = self.propose_candidate(
+              parent=incumbent,
+              evolve_trajectories=inc_evolve_trajs,
+              round_idx=t,
+              candidate_slot=slot,
+              new_version=cand_version,
+              b_t=b_t,
+              sigma_t=sigma_t,
+              untried_u_t=untried_u_t,
+              unproductive_b_t=unproductive_b_t,
+          )
+        except LLMConfigurationError:
+          raise
+        except (LLMInfrastructureError, LLMResponseValidationError) as prop_err:
+          entry = IterationAuditEntry(
+              iteration=t,
+              candidate_slot=slot,
+              parent_version=incumbent.version,
+              candidate_version=cand_version,
+              edit_budget_b_t=b_t,
+              stalled_sigma_t=sigma_t,
+              unproductive_components_b_t=unproductive_b_t,
+              targeted_components=[],
+              actually_changed_loci=[],
+              actually_changed_components=[],
+              evolve_mean_reward=0.0,
+              incumbent_evolve_reward=round(inc_score, 4),
+              s_star=round(self.s_star, 4),
+              delta_s=0.0,
+              noise_band_delta=self.config.noise_band_delta,
+              delta_c=0.0,
+              structural_novelty_nu=0,
+              mean_policy_tokens=0.0,
+              incumbent_policy_tokens=round(inc_tokens, 1),
+              bootstrap_ci_95=[0.0, 0.0],
+              p_value_perm=1.0,
+              num_valid_pairs=0,
+              num_excluded_infra_pairs=0,
+              leakage_score=0.0,
+              leakage_reasons="Skipped due to Proposer error",
+              accepted=False,
+              promoted_to_incumbent=False,
+              outcome_category="proposer_error_skipped",
+              rejection_reason=f"Proposer error skipped safely: {prop_err}",
+              mutation_summary="Proposer call failed; slot skipped.",
+              diff_file="",
+              overfitting_caught_in_act=False,
+          )
+          round_audit_entries.append(entry)
+          continue
+
+        # 1. Pre-Rollout Placeholder & AST Validation
+        ok_integrity, integrity_msg = raw_candidate.validate_integrity()
+        if not ok_integrity:
+          diff_file = self.save_harness_diff(incumbent, raw_candidate)
+          entry = IterationAuditEntry(
+              iteration=t,
+              candidate_slot=slot,
+              parent_version=incumbent.version,
+              candidate_version=cand_version,
+              edit_budget_b_t=b_t,
+              stalled_sigma_t=sigma_t,
+              unproductive_components_b_t=unproductive_b_t,
+              targeted_components=raw_candidate.edited_components,
+              actually_changed_loci=raw_candidate.edited_loci,
+              actually_changed_components=raw_candidate.edited_components,
+              evolve_mean_reward=0.0,
+              incumbent_evolve_reward=round(inc_score, 4),
+              s_star=round(self.s_star, 4),
+              delta_s=0.0,
+              noise_band_delta=self.config.noise_band_delta,
+              delta_c=0.0,
+              structural_novelty_nu=0,
+              mean_policy_tokens=0.0,
+              incumbent_policy_tokens=round(inc_tokens, 1),
+              bootstrap_ci_95=[0.0, 0.0],
+              p_value_perm=1.0,
+              num_valid_pairs=0,
+              num_excluded_infra_pairs=0,
+              leakage_score=0.0,
+              leakage_reasons="Blocked before Critic by integrity check",
+              accepted=False,
+              promoted_to_incumbent=False,
+              outcome_category="rejected_placeholder_or_syntax",
+              rejection_reason=f"Rejected pre-rollout by integrity check: {integrity_msg}",
+              mutation_summary=raw_candidate.mutation_summary,
+              diff_file=diff_file,
+              overfitting_caught_in_act=False,
+          )
+          self._append_edit_records(
+              round_idx=t,
+              candidate=raw_candidate,
+              delta_s=0.0,
+              delta_c=0.0,
+              accepted=0,
+              category="rejected_placeholder_or_syntax",
+          )
+          round_audit_entries.append(entry)
+          continue
+
+        # 2. Pre-Rollout 5-Locus Leakage Critic
+        leak_score, leak_reasons = self.run_pre_rollout_leakage_critic(
+            raw_candidate, all_known_tasks, round_idx=t * 10 + slot
+        )
+        if leak_score > self.config.leakage_reject_threshold:
+          diff_file = self.save_harness_diff(incumbent, raw_candidate)
+          entry = IterationAuditEntry(
+              iteration=t,
+              candidate_slot=slot,
+              parent_version=incumbent.version,
+              candidate_version=cand_version,
+              edit_budget_b_t=b_t,
+              stalled_sigma_t=sigma_t,
+              unproductive_components_b_t=unproductive_b_t,
+              targeted_components=raw_candidate.edited_components,
+              actually_changed_loci=raw_candidate.edited_loci,
+              actually_changed_components=raw_candidate.edited_components,
+              evolve_mean_reward=0.0,
+              incumbent_evolve_reward=round(inc_score, 4),
+              s_star=round(self.s_star, 4),
+              delta_s=0.0,
+              noise_band_delta=self.config.noise_band_delta,
+              delta_c=0.0,
+              structural_novelty_nu=0,
+              mean_policy_tokens=0.0,
+              incumbent_policy_tokens=round(inc_tokens, 1),
+              bootstrap_ci_95=[0.0, 0.0],
+              p_value_perm=1.0,
+              num_valid_pairs=0,
+              num_excluded_infra_pairs=0,
+              leakage_score=round(leak_score, 4),
+              leakage_reasons=leak_reasons,
+              accepted=False,
+              promoted_to_incumbent=False,
+              outcome_category="rejected_leakage_critic",
+              rejection_reason=(
+                  f"Rejected pre-rollout by Leakage Critic "
+                  f"(C_leak={leak_score:.2f} > {self.config.leakage_reject_threshold:.2f}): "
+                  f"{leak_reasons}"
+              ),
+              mutation_summary=raw_candidate.mutation_summary,
+              diff_file=diff_file,
+              overfitting_caught_in_act=True,
+          )
+          self._append_edit_records(
+              round_idx=t,
+              candidate=raw_candidate,
+              delta_s=0.0,
+              delta_c=0.0,
+              accepted=0,
+              category="rejected_leakage_critic",
+          )
+          round_audit_entries.append(entry)
+          continue
+
+        # 3. Pre-Rollout Simplicity & B_t Pruning (runs BEFORE any trial rollouts!)
+        candidate = self.prune_candidate_pre_rollout(
+            parent=incumbent,
+            candidate=raw_candidate,
+            unproductive_b_t=unproductive_b_t,
+            round_idx=t * 10 + slot,
+        )
+        diff_file = self.save_harness_diff(incumbent, candidate)
+
+        # 4. Evaluate candidate on gate_tasks across selection_seeds
+        cand_gate_trajs = self.evaluate_cohort(
+            candidate,
+            gate_tasks,
+            split_tag=f"gate_r{t}_s{slot}",
+            seeds=selection_seeds,
+        )
+
+        # 5. Evaluate RRSI Algorithm 2 Acceptance Gate
+        gate_res = compute_rrsi_acceptance_gate(
+            incumbent_trajs=inc_gate_trajs,
+            candidate_trajs=cand_gate_trajs,
+            s_star=self.s_star,
+            candidate_components=candidate.edited_components,
+            accepted_component_counts=self.accepted_component_counts,
+            config=self.config,
+        )
+
+        if gate_res.passed:
+          admissible_candidates.append(
+              (candidate, gate_res, cand_gate_trajs, len(round_audit_entries))
+          )
+
+        entry = IterationAuditEntry(
+            iteration=t,
+            candidate_slot=slot,
+            parent_version=incumbent.version,
+            candidate_version=candidate.version,
+            edit_budget_b_t=b_t,
+            stalled_sigma_t=sigma_t,
+            unproductive_components_b_t=unproductive_b_t,
+            targeted_components=raw_candidate.edited_components,
+            actually_changed_loci=candidate.edited_loci,
+            actually_changed_components=candidate.edited_components,
+            evolve_mean_reward=gate_res.candidate_score,
+            incumbent_evolve_reward=gate_res.incumbent_score,
+            s_star=round(max(self.s_star, gate_res.incumbent_score), 4),
+            delta_s=gate_res.delta_s,
+            noise_band_delta=gate_res.noise_band_delta,
+            delta_c=gate_res.delta_c,
+            structural_novelty_nu=gate_res.structural_novelty_nu,
+            mean_policy_tokens=gate_res.candidate_mean_tokens,
+            incumbent_policy_tokens=gate_res.incumbent_mean_tokens,
+            bootstrap_ci_95=[
+                gate_res.bootstrap_ci_low,
+                gate_res.bootstrap_ci_high,
+            ],
+            p_value_perm=gate_res.p_value_perm,
+            num_valid_pairs=gate_res.num_valid_pairs,
+            num_excluded_infra_pairs=gate_res.num_excluded_infra_pairs,
+            leakage_score=round(leak_score, 4),
+            leakage_reasons=leak_reasons,
+            accepted=gate_res.passed,
+            promoted_to_incumbent=False,
+            outcome_category=gate_res.admissibility_branch,
+            rejection_reason=gate_res.gate_reason,
+            mutation_summary=candidate.mutation_summary,
+            diff_file=diff_file,
+            overfitting_caught_in_act=False,
+        )
+        round_audit_entries.append(entry)
+
+      # RRSI Algorithm 2 Step 4: Among all admissible candidates A_t, promote argmax S_hat(H')
+      promoted_version: str | None = None
+      if admissible_candidates:
+        admissible_candidates.sort(
+            key=lambda item: (item[1].candidate_score, -item[1].delta_c),
+            reverse=True,
+        )
+        best_cand, best_gate, best_trajs, best_entry_idx = admissible_candidates[0]
+        promoted_version = best_cand.version
+        round_audit_entries[best_entry_idx].promoted_to_incumbent = True
+        incumbent = best_cand
+        inc_evolve_trajs = best_trajs
+        self.s_star = max(self.s_star, best_gate.candidate_score)
+        self.score_history.append(best_gate.candidate_score)
+        self.archive.append(best_cand)
+        for comp in best_cand.edited_components:
+          self.accepted_component_counts[comp] = (
+              self.accepted_component_counts.get(comp, 0) + 1
+          )
+      else:
+        self.score_history.append(inc_score)
+
+      # Record atomic edit history L_{t+1} (Eq. 10) and write audit_log.jsonl
+      for entry in round_audit_entries:
+        is_promoted = 1 if entry.candidate_version == promoted_version else 0
+        for comp in entry.actually_changed_components or ["control_flow"]:
+          locus = RRSI_COMPONENT_TO_LOCUS.get(comp, "completion_gate_prompt")
+          self.edit_history.append(
+              EditHistoryRecord(
+                  round_idx=t,
+                  candidate_version=entry.candidate_version,
+                  component=comp,
+                  locus=locus,
+                  hypothesis=entry.mutation_summary,
+                  diff_summary=entry.diff_file,
+                  delta_s=entry.delta_s,
+                  delta_c=entry.delta_c,
+                  accepted=is_promoted,
+                  rejection_category=entry.outcome_category,
+              )
+          )
+        self.audit_log.append(entry)
+        with self.audit_log_path.open("a", encoding="utf-8") as f:
+          f.write(json.dumps(asdict(entry)) + "\n")
+
+      # Save full resumable checkpoint at the end of every round
+      self.save_checkpoint(round_idx=t, champion=incumbent)
+
+    # Final OOD Evaluation on Held-Out Test Split (if provided)
+    test_summary: dict[str, Any] = {}
     if test_tasks:
       h0 = self.archive[0]
-      h0_test_score, h0_test_tokens, _, _ = self.evaluate_split(
-          h0, test_tasks, split_tag="heldout_test", seeds=1, iter_tag="final"
+      h0_test_trajs = self.evaluate_cohort(
+          h0, test_tasks, split_tag="test_h0", seeds=(0,)
       )
-      if incumbent.version != h0.version:
-        champ_test_score, champ_test_tokens, _, _ = self.evaluate_split(
-            incumbent,
-            test_tasks,
-            split_tag="heldout_test",
-            seeds=1,
-            iter_tag="final",
-        )
+      valid_h0_test = [tr for tr in h0_test_trajs if not tr.infra_error]
+      h0_test_score = (
+          sum(tr.reward for tr in valid_h0_test) / len(valid_h0_test)
+          if valid_h0_test
+          else 0.0
+      )
+      h0_test_tok = (
+          sum(tr.policy_tokens for tr in valid_h0_test) / len(valid_h0_test)
+          if valid_h0_test
+          else 0.0
+      )
+
+      if incumbent.version == h0.version:
+        champ_test_score, champ_test_tok = h0_test_score, h0_test_tok
       else:
-        champ_test_score, champ_test_tokens = h0_test_score, h0_test_tokens
+        champ_test_trajs = self.evaluate_cohort(
+            incumbent, test_tasks, split_tag="test_champ", seeds=(0,)
+        )
+        valid_c_test = [tr for tr in champ_test_trajs if not tr.infra_error]
+        champ_test_score = (
+            sum(tr.reward for tr in valid_c_test) / len(valid_c_test)
+            if valid_c_test
+            else 0.0
+        )
+        champ_test_tok = (
+            sum(tr.policy_tokens for tr in valid_c_test) / len(valid_c_test)
+            if valid_c_test
+            else 0.0
+        )
+
       test_summary = {
           "h0_test_score": round(h0_test_score, 4),
-          "h0_test_tokens": round(h0_test_tokens, 1),
+          "h0_test_tokens": round(h0_test_tok, 1),
           "champion_version": incumbent.version,
           "champion_test_score": round(champ_test_score, 4),
-          "champion_test_tokens": round(champ_test_tokens, 1),
+          "champion_test_tokens": round(champ_test_tok, 1),
           "ood_generalization_gain": round(champ_test_score - h0_test_score, 4),
       }
 
-    return {
-        "champion": incumbent,
-        "archive": self.archive,
-        "audit_log": self.audit_log,
-        "test_summary": test_summary,
-        "model_tier_usage": self.router.summary_by_tier(),
-    }
+    return incumbent, test_summary
 
-  def _record_iteration_outcome(
+  def _append_edit_records(
       self,
-      iteration: int,
-      parent: Terminus2HarnessConfig,
+      round_idx: int,
       candidate: Terminus2HarnessConfig,
-      k_t: int,
-      allowed_loci: list[str],
-      changed_loci: list[str],
-      ablated_loci: list[str],
-      c_train_score: float,
-      inc_train_score: float,
-      c_sel_score: float,
-      inc_sel_score: float,
-      mean_diff: float,
-      reg_diff: float,
-      se_margin: float,
-      p_perm: float,
-      c_tokens: float,
-      token_cap: float,
-      comp_penalty: float,
-      leakage_score: float,
-      leakage_reasons: str,
-      accepted: bool,
-      outcome_category: str,
-      rejection_reason: str,
-      diff_filename: str,
-      overfitting_caught: bool,
+      delta_s: float,
+      delta_c: float,
+      accepted: int,
+      category: str,
   ) -> None:
-    entry = GenerationAuditEntry(
-        iteration=iteration,
-        parent_version=parent.version,
-        candidate_version=candidate.version,
-        edit_budget_k_t=k_t,
-        targeted_loci=allowed_loci,
-        actually_changed_loci=changed_loci,
-        ablated_loci=ablated_loci,
-        train_mean_reward=round(c_train_score, 4),
-        incumbent_train_reward=round(inc_train_score, 4),
-        selection_mean_reward=round(c_sel_score, 4),
-        incumbent_selection_reward=round(inc_sel_score, 4),
-        paired_mean_diff=round(mean_diff, 4),
-        regularized_diff=round(reg_diff, 4),
-        paired_se_margin=round(se_margin, 4),
-        p_value_perm=round(p_perm, 4),
-        mean_policy_tokens=round(c_tokens, 1),
-        token_cap_used=round(token_cap, 1),
-        complexity_penalty=round(comp_penalty, 4),
-        leakage_score=round(leakage_score, 4),
-        leakage_reasons=leakage_reasons,
-        accepted=accepted,
-        outcome_category=outcome_category,
-        rejection_reason=rejection_reason,
-        mutation_summary=candidate.mutation_summary,
-        diff_file=diff_filename,
-        overfitting_caught_in_act=overfitting_caught,
-    )
-    self.audit_log.append(entry)
-    with self.audit_log_path.open("a", encoding="utf-8") as f:
-      f.write(json.dumps(entry.__dict__) + "\n")
-
-    # Append ONLY blind (Selection-free) telemetry to `blind_proposer_history`
-    self.blind_proposer_history.append({
-        "iteration": iteration,
-        "candidate_version": candidate.version,
-        "actually_changed_loci": changed_loci,
-        "train_score": round(c_train_score, 4),
-        "accepted": accepted,
-        "outcome_category": outcome_category,
-        "mutation_summary": candidate.mutation_summary,
-    })
-
-    # Write resumable checkpoint
-    ckpt_path = self.checkpoints_dir / f"checkpoint_iter_{iteration}.json"
-    ckpt_path.write_text(
-        json.dumps(
-            {
-                "iteration": iteration,
-                "champion_version": (
-                    candidate.version if accepted else parent.version
-                ),
-                "locus_counts": self.locus_counts,
-                "locus_gains": self.locus_gains,
-                "blind_proposer_history": self.blind_proposer_history,
-            },
-            indent=2,
-        )
-    )
+    for comp in candidate.edited_components or ["control_flow"]:
+      locus = RRSI_COMPONENT_TO_LOCUS.get(comp, "completion_gate_prompt")
+      self.edit_history.append(
+          EditHistoryRecord(
+              round_idx=round_idx,
+              candidate_version=candidate.version,
+              component=comp,
+              locus=locus,
+              hypothesis=candidate.mutation_summary,
+              diff_summary=f"{candidate.parent_version}_to_{candidate.version}.patch",
+              delta_s=delta_s,
+              delta_c=delta_c,
+              accepted=accepted,
+              rejection_category=category,
+          )
+      )

@@ -1,23 +1,20 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "rrsi-exp"
-version = "0.2.0"
-description = "Regularized Recursive Self-Improvement (RRSI + AIDE^2) for the Terminus-2 Agent Harness with Tiered Gemini Models"
+version = "0.3.0"
+description = "Regularized Recursive Self-Improvement (RRSI arXiv:2609.24972 + AIDE^2 arXiv:2609.26457) for Terminus-2 Agent Harnesses"
 readme = "README.md"
-requires-python = ">=3.11"
-authors = [
-  { name = "soumitran" }
-]
+requires-python = ">=3.11,<3.15"
 dependencies = []
+
+[dependency-groups]
+dev = []
 
 [project.scripts]
 rrsi-run = "rrsi_exp.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
-
-[tool.uv]
-managed = true

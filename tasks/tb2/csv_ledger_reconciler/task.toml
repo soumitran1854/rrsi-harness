@@ -1,0 +1,16 @@
+version = "1.0"
+
+[metadata]
+task_id = "csv_ledger_reconciler"
+split = "selection"
+category = "software-engineering"
+
+[verifier]
+timeout_sec = 900.0
+
+[agent]
+timeout_sec = 900.0
+
+[rrsi]
+split = "selection"
+forbidden_leak_tokens = ["invoices.csv", "reconciled.json", "amount_cents", "20000", "15200"]

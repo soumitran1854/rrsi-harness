@@ -1,0 +1,1 @@
+Inspect all `access.log.*` files in `/workspace`. Count how many log lines have an HTTP 5xx status code (500-599), and identify which endpoint path has the highest number of 5xx errors (break ties alphabetically). Write the result to `/workspace/summary.json` with keys `{"total_500": <int>, "top_endpoint": "<str>"}`.

@@ -1,0 +1,6 @@
+id,region,amount_cents,status
+inv_1,US,12500,PAID
+inv_2,EU,8400,PAID
+inv_3,US,4000,VOID
+inv_4,US,7500,PAID
+inv_5,APAC,15200,PAID

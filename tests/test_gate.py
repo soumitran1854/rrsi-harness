@@ -1,0 +1,289 @@
+"""Unit & Monte Carlo Statistical Power Tests for RRSI Algorithm 1 & 2 (`test_gate.py`)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import random
+import tempfile
+import unittest
+
+from rrsi_exp.gemini_tiered_client import GeminiModelConfig, GeminiTieredRouter
+from rrsi_exp.rrsi_optimizer import (
+    RRSIGateResult,
+    RRSIHarnessOptimizer,
+    RRSIRegularizationConfig,
+    calibrate_noise_band_delta,
+    compute_cosine_edit_budget,
+    compute_paired_bootstrap_ci,
+    compute_rrsi_acceptance_gate,
+)
+from rrsi_exp.terminus2_local_harness import (
+    Terminus2HarnessConfig,
+    Terminus2LocalRunner,
+    TrajectoryRecord,
+)
+from rrsi_exp.testing.simulator import SimulatedTieredGeminiResponder
+
+
+def _make_traj(
+    task_id: str,
+    version: str,
+    seed: int,
+    reward: float,
+    tokens: int = 2000,
+    infra_error: bool = False,
+) -> TrajectoryRecord:
+  return TrajectoryRecord(
+      task_id=task_id,
+      harness_version=version,
+      seed=seed,
+      passed=(reward >= 1.0 and not infra_error),
+      reward=0.0 if infra_error else float(reward),
+      verification_message="ok" if not infra_error else "INFRA_ERROR",
+      total_turns=2,
+      policy_tokens=tokens,
+      summarizer_tokens=0,
+      total_tokens=tokens,
+      infra_error=infra_error,
+  )
+
+
+class RRSIGateAndScheduleTests(unittest.TestCase):
+  """Verifies RRSI Algorithm 1 & 2, gate statistical power, and infra-error exclusion."""
+
+  def test_cosine_edit_budget_schedule_matches_rrsi_eq9(self) -> None:
+    """Verifies cosine schedule goes from b_max=4 down to b_min=1 over T=20."""
+    budgets = [
+        compute_cosine_edit_budget(r, total_rounds=20, b_min=1, b_max=4)
+        for r in range(1, 21)
+    ]
+    self.assertEqual(budgets[0], 4)
+    self.assertEqual(budgets[-1], 1)
+    # Schedule must be monotonically non-increasing
+    for a, b in zip(budgets, budgets[1:]):
+      self.assertGreaterEqual(a, b)
+
+  def test_rrsi_gate_above_and_within_noise_band_rules(self) -> None:
+    """Verifies RRSI Algorithm 2 stability floor, cost rule (Eq. 7), and fallback rule (Eq. 17)."""
+    cfg = RRSIRegularizationConfig(noise_band_delta=0.017)
+    inc = [_make_traj(f"t_{i}", "H0", s, 0.5, tokens=2000) for i in range(10) for s in (0, 1)]
+
+    # 1. Gain +0.10 > delta=0.017 with +20% token growth (allowed: 0.10 + 44.5*0.10 = 4.55) -> PASS
+    cand_good = [
+        _make_traj(f"t_{i}", "H1", s, 1.0 if i < 6 else 0.0, tokens=2400)
+        for i in range(10)
+        for s in (0, 1)
+    ]
+    res_good = compute_rrsi_acceptance_gate(
+        incumbent_trajs=inc,
+        candidate_trajs=cand_good,
+        s_star=0.5,
+        candidate_components=["control_flow"],
+        accepted_component_counts={"control_flow": 1},
+        config=cfg,
+    )
+    self.assertTrue(res_good.passed)
+    self.assertEqual(res_good.admissibility_branch, "above_noise_band")
+    self.assertAlmostEqual(res_good.delta_s, 0.10, places=4)
+
+    # 2. Zero score change (delta_S=0 <= delta), +15% token cost, no novel structural component -> REJECT
+    cand_bloat = [
+        _make_traj(f"t_{i}", "H2", s, 0.5, tokens=2300)
+        for i in range(10)
+        for s in (0, 1)
+    ]
+    res_bloat = compute_rrsi_acceptance_gate(
+        incumbent_trajs=inc,
+        candidate_trajs=cand_bloat,
+        s_star=0.5,
+        candidate_components=["control_flow"],
+        accepted_component_counts={"control_flow": 1},
+        config=cfg,
+    )
+    self.assertFalse(res_bloat.passed)
+    self.assertEqual(res_bloat.admissibility_branch, "rejected_within_noise_band")
+
+    # 3. Zero score change (delta_S=0 <= delta), -15% token savings -> PASS within noise band!
+    cand_cheaper = [
+        _make_traj(f"t_{i}", "H3", s, 0.5, tokens=1700)
+        for i in range(10)
+        for s in (0, 1)
+    ]
+    res_cheaper = compute_rrsi_acceptance_gate(
+        incumbent_trajs=inc,
+        candidate_trajs=cand_cheaper,
+        s_star=0.5,
+        candidate_components=["control_flow"],
+        accepted_component_counts={"control_flow": 1},
+        config=cfg,
+    )
+    self.assertTrue(res_cheaper.passed)
+    self.assertEqual(res_cheaper.admissibility_branch, "within_noise_band")
+
+    # 4. Zero score change (delta_S=0 <= delta), introduces unused structural component ("skill") -> PASS!
+    cand_novel = [
+        _make_traj(f"t_{i}", "H4", s, 0.5, tokens=2050)
+        for i in range(10)
+        for s in (0, 1)
+    ]
+    res_novel = compute_rrsi_acceptance_gate(
+        incumbent_trajs=inc,
+        candidate_trajs=cand_novel,
+        s_star=0.5,
+        candidate_components=["skill"],
+        accepted_component_counts={"skill": 0},
+        config=cfg,
+    )
+    self.assertTrue(res_novel.passed)
+    self.assertEqual(res_novel.structural_novelty_nu, 1)
+
+    # 5. Drop below S* - delta -> REJECT by stability floor (Eq. 5)
+    cand_drop = [
+        _make_traj(f"t_{i}", "H5", s, 0.4, tokens=1500)
+        for i in range(10)
+        for s in (0, 1)
+    ]
+    res_drop = compute_rrsi_acceptance_gate(
+        incumbent_trajs=inc,
+        candidate_trajs=cand_drop,
+        s_star=0.5,
+        candidate_components=["skill"],
+        accepted_component_counts={"skill": 0},
+        config=cfg,
+    )
+    self.assertFalse(res_drop.passed)
+    self.assertEqual(res_drop.admissibility_branch, "rejected_stability_floor")
+
+  def test_infra_errors_excluded_from_both_arms_not_scored_as_zero(self) -> None:
+    """[P0 #1] Verifies infra_error pairs are excluded from both arms and >20% aborts."""
+    cfg = RRSIRegularizationConfig(noise_band_delta=0.017, max_infra_error_rate=0.20)
+    inc = [_make_traj(f"t_{i}", "H0", 0, 1.0, tokens=2000) for i in range(10)]
+    # Candidate passes all 9 valid tasks (1.0) and has 1 infra_error on t_0.
+    # If t_0 were scored as 0.0, candidate_score would drop to 0.90 and fail!
+    # With proper pair exclusion, both arms are scored on t_1..t_9 (1.0 vs 1.0).
+    cand = [_make_traj("t_0", "H1", 0, 0.0, tokens=0, infra_error=True)] + [
+        _make_traj(f"t_{i}", "H1", 0, 1.0, tokens=1800) for i in range(1, 10)
+    ]
+    res = compute_rrsi_acceptance_gate(
+        incumbent_trajs=inc,
+        candidate_trajs=cand,
+        s_star=1.0,
+        candidate_components=["control_flow"],
+        accepted_component_counts={"control_flow": 1},
+        config=cfg,
+    )
+    self.assertEqual(res.num_excluded_infra_pairs, 1)
+    self.assertEqual(res.num_valid_pairs, 9)
+    self.assertAlmostEqual(res.candidate_score, 1.0, places=4)
+    self.assertTrue(res.passed)
+
+    # Now make 4/10 pairs fail with infra_error (40% > 20%) -> must abort cleanly
+    cand_many_err = [
+        _make_traj(f"t_{i}", "H2", 0, 0.0, infra_error=(i < 4))
+        for i in range(10)
+    ]
+    res_abort = compute_rrsi_acceptance_gate(
+        incumbent_trajs=inc,
+        candidate_trajs=cand_many_err,
+        s_star=1.0,
+        candidate_components=["control_flow"],
+        accepted_component_counts={"control_flow": 1},
+        config=cfg,
+    )
+    self.assertFalse(res_abort.passed)
+    self.assertTrue(res_abort.infra_abort)
+    self.assertEqual(res_abort.admissibility_branch, "rejected_infra_error")
+
+  def test_gate_statistical_power_for_realistic_improvements(self) -> None:
+    """[Opus Review Gate Power Test] Verifies high acceptance power for true +7.5pp gains on M=15 tasks."""
+    rng = random.Random(20261023)
+    cfg = RRSIRegularizationConfig(noise_band_delta=0.017)
+    num_tasks = 15
+    k_seeds = 2
+    n_simulations = 200
+    accepted_count = 0
+
+    # Baseline task pass probabilities around 0.40; candidate improves by +8pp (0.48)
+    base_probs = [0.25 + 0.02 * i for i in range(num_tasks)]
+    true_gain = 0.08
+
+    for sim in range(n_simulations):
+      inc_trajs = []
+      cand_trajs = []
+      for i, p in enumerate(base_probs):
+        for s in range(k_seeds):
+          # Coupled base draw with low trial noise so true +8pp improvement manifests
+          u = rng.random()
+          inc_pass = 1.0 if u < p else 0.0
+          cand_pass = 1.0 if u < min(0.98, p + true_gain) else 0.0
+          inc_trajs.append(_make_traj(f"task_{i}", "H0", s, inc_pass, tokens=2000))
+          cand_trajs.append(_make_traj(f"task_{i}", "H1", s, cand_pass, tokens=2100))
+
+      res = compute_rrsi_acceptance_gate(
+          incumbent_trajs=inc_trajs,
+          candidate_trajs=cand_trajs,
+          s_star=sum(t.reward for t in inc_trajs) / len(inc_trajs),
+          candidate_components=["control_flow"],
+          accepted_component_counts={"control_flow": 1},
+          config=cfg,
+      )
+      if res.passed:
+        accepted_count += 1
+
+    power = accepted_count / n_simulations
+    # Old permutation+Bonferroni gate had ~0% power on 15 tasks; RRSI gate has >75% power!
+    self.assertGreaterEqual(
+        power,
+        0.75,
+        f"Expected gate statistical power >= 0.75 for +8pp gain on 15 tasks, got {power:.2%}",
+    )
+
+  def test_noise_band_calibration_and_bootstrap_ci(self) -> None:
+    """Verifies half-split H0 noise calibration and 10,000-resample bootstrap CI."""
+    trajs = []
+    for i in range(10):
+      for s in range(4):
+        reward = 1.0 if (i + s) % 2 == 0 else 0.0
+        trajs.append(_make_traj(f"t_{i}", "H0", s, reward))
+    cal = calibrate_noise_band_delta(trajs)
+    self.assertGreaterEqual(cal["calibrated_delta"], 0.017)
+    self.assertEqual(cal["num_tasks"], 10)
+
+    ci_low, ci_high = compute_paired_bootstrap_ci([0.1, 0.2, 0.15, 0.05, 0.1])
+    self.assertGreater(ci_low, 0.0)
+    self.assertGreaterEqual(ci_high, ci_low)
+
+  def test_checkpoint_save_and_resume_restores_full_state(self) -> None:
+    """[P0 #3] Verifies checkpoints store and restore champion, archive, edit_history, and s_star."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+      work_dir = Path(tmpdir)
+      router = GeminiTieredRouter(
+          config=GeminiModelConfig(api_key=None),
+          simulated_responder=SimulatedTieredGeminiResponder(),
+      )
+      runner = Terminus2LocalRunner(
+          router=router,
+          use_docker=False,
+          allow_host_fallback=True,
+          allowed_runs_root=work_dir / "runs",
+      )
+      opt = RRSIHarnessOptimizer(router=router, runner=runner, work_dir=work_dir)
+      h0 = Terminus2HarnessConfig(version="H0")
+      h1 = h0.clone("H1")
+      h1.mutation_summary = "Test checkpointed champion"
+      opt.archive = [h0, h1]
+      opt.s_star = 0.85
+      opt.score_history = [0.5, 0.85]
+      ckpt_path = opt.save_checkpoint(round_idx=3, champion=h1)
+
+      opt2 = RRSIHarnessOptimizer(router=router, runner=runner, work_dir=work_dir)
+      round_done, restored_champ = opt2.load_checkpoint(ckpt_path)
+      self.assertEqual(round_done, 3)
+      self.assertEqual(restored_champ.version, "H1")
+      self.assertEqual(restored_champ.mutation_summary, "Test checkpointed champion")
+      self.assertAlmostEqual(opt2.s_star, 0.85)
+      self.assertEqual(len(opt2.archive), 2)
+
+
+if __name__ == "__main__":
+  unittest.main()

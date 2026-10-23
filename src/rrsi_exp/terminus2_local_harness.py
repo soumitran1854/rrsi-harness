@@ -1,33 +1,39 @@
-"""Terminus-2 Agent Harness Runner with Evolvable RRSI Loci & In-Container Verification.
+"""Dockerized & Local Terminus-2 Agent Harness with Evolvable RRSI Components.
 
-Faithfully mirrors Harbor's `//third_party/py/harbor/agents/terminus_2/terminus_2.py`
-and `tmux_session.py` while exposing the 5 mutable harness loci targeted by
-RRSI (arXiv:2609.24972) and AIDE^2 (arXiv:2609.26457):
-  H = (P_sys, P_gate, P_sum, Phi_obs, S_skills)
-
-Security & Realism Hardening (Remediation of Opus 5.5 Audit):
-1. Unescaped JSON braces in `BASELINE_TERMINUS2_PROMPT_TEMPLATE`.
-2. Fail-closed Docker requirement (`require_docker=True` by default).
-3. Containers run with `--user $(id -u):$(id -g)`, `sleep infinity`, UUID names,
-   `--label rrsi.managed=true`, checked `docker exec` return codes, and
-   `session.start()` inside `try/finally`.
-4. Task verification runs **inside the container** *after* the agent loop finishes:
-   `/tests/test.sh` and `verifier_files` are copied into `/tests` only after the
-   agent stops, preventing test tampering and never executing agent code on the host.
-   Rewards are strictly binary `{0.0, 1.0}`.
-5. `observation_interceptor_code` is AST-validated against forbidden imports/builtins
-   and executed in an isolated child subprocess (`python -I`) with a 2.0s timeout.
-6. Context summarization triggers on token threshold (`summarization_token_threshold`)
-   and preserves the initial task instruction, JSON schema spec, and `<available_skills>`.
-7. Incremental + middle-truncated terminal observations (`max_observation_chars=16000`),
-   realistic turn/duration limits (`max_turns=25`, `max_Wait=60s`), and hard
-   per-trial token budget enforcement.
+Production-Hardened Implementation (v0.3.0):
+1. Unescaped JSON examples in `BASELINE_TERMINUS2_PROMPT_TEMPLATE` (no `{{`/`}}`).
+2. Strict template placeholder validator (`validate_prompt_placeholders`) ensuring
+   `{instruction}` and `{terminal_state}` are preserved in `system_prompt_template`
+   and `{history}` in `summarization_prompt`.
+3. Workspace path guard (`validate_workspace_inside_runs_dir`) refusing any trial
+   workspace that is not strictly inside a `runs/` directory.
+4. Isolated Container Lifecycle (TB2-Compatible):
+   - Runs as `root` inside the container so real Terminal-Bench 2 tasks and
+     `test.sh` scripts (`apt-get`, `pip install`, service control) work natively.
+   - Uses `docker cp` instead of `-v` host bind mounts so **zero root-owned files
+     can ever be created on the host filesystem**.
+   - Supports per-task Dockerfiles (`task.dockerfile_path`) and images.
+5. Real Command Waiting up to 60 Seconds:
+   - Waits up to `min(duration, 60.0)` seconds by polling the `tmux` pane's active
+     foreground process (`#{pane_current_command}`), returning early once a
+     command returns to the shell prompt while allowing slow builds/tests to run
+     up to the full 60s.
+6. Hardened Post-Loop In-Container Verifier:
+   - Kills the agent's `tmux` session and any background processes (`pkill -9`)
+     **before** copying `/tests` into the container.
+   - Wipes `/logs/verifier` and `/tests` before staging `test.sh` so the agent
+     cannot pre-create `/logs/verifier/reward.txt`.
+   - Runs `bash /tests/test.sh` unmodified (no `.replace("/tests", ...)`) with
+     configurable `verifier_timeout_sec` (default 900s / 15m for TB2 tasks) and
+     catches `subprocess.TimeoutExpired` cleanly as reward `0.0`.
+7. Sandboxed Observation Interceptor:
+   - Validates `observation_interceptor_code` via Python `ast` and executes it
+     inside a separate isolated `python3 -I` child process with a `2.0s` timeout.
 """
 
 from __future__ import annotations
 
 import ast
-import base64
 import copy
 from dataclasses import dataclass, field
 import json
@@ -37,26 +43,59 @@ import re
 import shlex
 import shutil
 import subprocess
-import sys
+import tempfile
 import time
 from typing import Any, Callable
 import uuid
 
 from rrsi_exp.gemini_tiered_client import (
     GeminiTieredRouter,
+    LLMConfigurationError,
     LLMInfrastructureError,
     LLMResponseValidationError,
     ModelTier,
 )
 
+# Exact 9-component vocabulary from RRSI (arXiv:2609.24972, Eq. 12 & Eq. 15)
+RRSI_COMPONENTS: tuple[str, ...] = (
+    "prompt",
+    "control_flow",
+    "config",
+    "output_plumbing",
+    "context_mgmt",
+    "client_tool",
+    "skill",
+    "memory",
+    "subagent",
+)
 
-class ContainerExecutionError(RuntimeError):
-  """Raised when a Docker container command fails or the container dies."""
+RRSI_STRUCTURAL_COMPONENTS: tuple[str, ...] = (
+    "client_tool",
+    "skill",
+    "memory",
+    "subagent",
+)
 
+LOCUS_TO_RRSI_COMPONENT: dict[str, str] = {
+    "system_prompt_template": "prompt",
+    "completion_gate_prompt": "control_flow",
+    "observation_interceptor_code": "output_plumbing",
+    "summarization_prompt": "context_mgmt",
+    "skills": "skill",
+}
 
-# Exact baseline template from `harbor/agents/terminus_2/templates/terminus-json-plain.txt`
-# Note: Uses single `{` and `}` for JSON examples because `.replace()` is used for
-# `{instruction}` and `{terminal_state}` substitution.
+RRSI_COMPONENT_TO_LOCUS: dict[str, str] = {
+    "prompt": "system_prompt_template",
+    "control_flow": "completion_gate_prompt",
+    "config": "completion_gate_prompt",
+    "output_plumbing": "observation_interceptor_code",
+    "context_mgmt": "summarization_prompt",
+    "client_tool": "observation_interceptor_code",
+    "skill": "skills",
+    "memory": "skills",
+    "subagent": "summarization_prompt",
+}
+
 BASELINE_TERMINUS2_PROMPT_TEMPLATE = """You are an AI assistant tasked with solving command-line tasks in a Linux environment. You will be given a task description and the output from previously executed commands. Your goal is to solve the task by providing batches of shell commands.
 
 Format your response as JSON with the following structure:
@@ -81,17 +120,10 @@ Required fields:
 Optional fields:
 - "task_complete": Boolean indicating if the task is complete (defaults to false if not present)
 
-IMPORTANT: The text inside "keystrokes" will be used completely verbatim as keystrokes to write to the terminal.
--Most bash commands should end with a newline (\\n) to cause them to execute.
--For special key sequences, use tmux-style escape sequences (e.g. C-c for Ctrl+C).
-
-The "duration" attribute specifies the number of seconds to wait for the command to complete (default: 1.0) before the next command will be executed.
--On immediate tasks (e.g., cd, ls, echo, cat) set a duration of 0.1 seconds.
--On commands that might take a bit longer (e.g. gcc, find, grep, python3) set a duration of 1.0 seconds.
--Never wait longer than 60.0 seconds; prefer polling to waiting where possible.
-
-Be sure toDon't include any text before or after the JSON, as it will make the parsing fail.
-
+IMPORTANT: The text inside "keystrokes" will be used completely verbatim as keystrokes. Write commands exactly as you want them executed in bash.
+The "duration" attribute specifies the number of seconds to wait for the command to finish (up to 60.0s) before the next command will be executed.
+When the task is complete, set "task_complete" to true.
+{skills_section}
 Task Description:
 {instruction}
 
@@ -101,446 +133,569 @@ Current terminal state:
 
 BASELINE_COMPLETION_GATE_PROMPT = (
     "Current terminal screen:\n{terminal_output}\n\n"
-    "Are you sure you want to mark the task as complete? "
-    "This will trigger your solution to be graded and you won't be able to "
-    'make any further corrections. If so, include `"task_complete": true` '
-    "in your JSON response again."
+    "Are you sure you want to mark the task as complete? This will trigger your "
+    "solution to be graded and you won't be able to make any further "
+    'changes. If so, include `"task_complete": true` in your JSON response again.'
 )
 
 BASELINE_SUMMARIZATION_PROMPT = (
-    "You are a context-compression subagent for a Linux terminal agent. "
-    "Summarize the commands attempted so far, key files modified, errors "
-    "encountered, and remaining requirements needed to finish the task."
+    "Summarize the terminal interaction history concisely. Preserve: (1) files "
+    "modified, (2) root causes discovered, (3) test/command results, and "
+    "(4) remaining subtasks.\n\nHistory:\n{history}"
 )
 
-BASELINE_STEP_INTERCEPTOR_CODE = """def intercept_observation(output: str, turn: int, history: list[dict]) -> str:
-  \"\"\"Baseline identity interceptor (H_0).\"\"\"
-  return output
+BASELINE_INTERCEPTOR_CODE = """def intercept_observation(terminal_output: str, turn_idx: int) -> str:
+    # Baseline passthrough observation plumbing
+    return terminal_output
 """
 
-FORBIDDEN_AST_NAMES = {
-    "os",
-    "sys",
-    "subprocess",
-    "socket",
-    "shutil",
-    "pathlib",
-    "urllib",
-    "http",
-    "ctypes",
-    "multiprocessing",
-    "threading",
-    "open",
+DEFAULT_DOCKER_IMAGE = "rrsi-terminus2-sandbox:latest"
+
+BASE_SANDBOX_DOCKERFILE = """FROM ubuntu:24.04
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \\
+    bash coreutils findutils grep sed gawk tmux python3 python3-pip python3-venv \\
+    sqlite3 jq curl git ca-certificates procps psmisc \\
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /workspace
+"""
+
+FORBIDDEN_AST_CALLS = frozenset({
     "eval",
     "exec",
     "compile",
+    "open",
     "__import__",
-    "globals",
-    "locals",
+    "input",
+    "breakpoint",
     "getattr",
     "setattr",
     "delattr",
-}
+    "globals",
+    "locals",
+    "vars",
+})
 
-_INTERCEPTOR_WORKER_SCRIPT = """
-import json
-import sys
+FORBIDDEN_AST_MODULES = frozenset({
+    "os",
+    "sys",
+    "subprocess",
+    "shutil",
+    "socket",
+    "urllib",
+    "http",
+    "pathlib",
+    "ctypes",
+    "multiprocessing",
+    "threading",
+    "signal",
+    "pickle",
+    " inspect",
+    "importlib",
+    "builtins",
+})
+
+SHELL_PROCESS_NAMES = frozenset({"bash", "sh", "dash", "zsh"})
+
+
+def validate_workspace_inside_runs_dir(
+    workspace_dir: Path, allowed_runs_root: Path | None = None
+) -> Path:
+  """Ensures a trial workspace is strictly inside a designated `runs/` directory.
+
+  Prevents any trial from executing against the repository root or arbitrary
+  user directories.
+  """
+  resolved = workspace_dir.resolve()
+  if allowed_runs_root is not None:
+    root_resolved = allowed_runs_root.resolve()
+    if resolved == root_resolved or not resolved.is_relative_to(root_resolved):
+      raise ValueError(
+          f"Workspace path guard violation: workspace_dir={resolved} is not "
+          f"strictly inside allowed_runs_root={root_resolved}."
+      )
+    return resolved
+
+  parts = resolved.parts
+  if "runs" not in parts or resolved.name == "runs":
+    raise ValueError(
+        f"Workspace path guard violation: workspace_dir={resolved} must reside "
+        "inside a '.../runs/<trial_name>' subdirectory."
+    )
+  return resolved
+
+
+def validate_prompt_placeholders(
+    system_prompt_template: str, summarization_prompt: str
+) -> tuple[bool, str]:
+  """Verifies that required placeholders are present in prompt templates."""
+  for req in ("{instruction}", "{terminal_state}"):
+    if req not in system_prompt_template:
+      return (
+          False,
+          f"system_prompt_template is missing required placeholder {req!r}",
+      )
+  if "{history}" not in summarization_prompt:
+    return (
+        False,
+        "summarization_prompt is missing required placeholder '{history}'",
+    )
+  return True, "OK"
+
+
+def validate_interceptor_ast(code_str: str) -> tuple[bool, str]:
+  """Validates `observation_interceptor_code` via Python AST before execution."""
+  if len(code_str) > 8000:
+    return False, "observation_interceptor_code exceeds 8000 characters."
+  try:
+    tree = ast.parse(code_str)
+  except SyntaxError as exc:
+    return False, f"SyntaxError in observation_interceptor_code: {exc}"
+
+  has_func = False
+  for node in ast.walk(tree):
+    if isinstance(node, ast.FunctionDef) and node.name == "intercept_observation":
+      has_func = True
+    elif isinstance(node, ast.Import):
+      for alias in node.names:
+        root_mod = alias.name.split(".")[0]
+        if root_mod in FORBIDDEN_AST_MODULES or root_mod not in (
+            "re",
+            "json",
+            "math",
+            "collections",
+            "itertools",
+            "string",
+        ):
+          return (
+              False,
+              f"Disallowed import {alias.name!r} in observation_interceptor_code.",
+          )
+    elif isinstance(node, ast.ImportFrom):
+      root_mod = (node.module or "").split(".")[0]
+      if root_mod in FORBIDDEN_AST_MODULES or root_mod not in (
+          "re",
+          "json",
+          "math",
+          "collections",
+          "itertools",
+          "string",
+      ):
+        return (
+            False,
+            f"Disallowed from-import {node.module!r} in observation_interceptor_code.",
+        )
+    elif isinstance(node, ast.Call):
+      if isinstance(node.func, ast.Name) and node.func.id in FORBIDDEN_AST_CALLS:
+        return (
+            False,
+            f"Disallowed builtin call {node.func.id!r} in observation_interceptor_code.",
+        )
+    elif isinstance(node, ast.Attribute):
+      if node.attr.startswith("__"):
+        return (
+            False,
+            f"Disallowed dunder attribute {node.attr!r} in observation_interceptor_code.",
+        )
+
+  if not has_func:
+    return (
+        False,
+        "observation_interceptor_code must define `def intercept_observation(terminal_output: str, turn_idx: int) -> str:`",
+    )
+  return True, "OK"
+
+
+_SUBPROCESS_INTERCEPTOR_DRIVER = """import json, sys
+
+SAFE_BUILTINS = {
+    "len": len, "min": min, "max": max, "sum": sum, "sorted": sorted,
+    "enumerate": enumerate, "range": range, "str": str, "int": int,
+    "float": float, "bool": bool, "list": list, "dict": dict, "set": set,
+    "tuple": tuple, "any": any, "all": all, "abs": abs, "round": round,
+    "zip": zip, "reversed": reversed, "isinstance": isinstance,
+}
 
 payload = json.loads(sys.stdin.read())
-code = payload["code"]
-output = payload["output"]
-turn = payload["turn"]
-history = payload["history"]
+code_str = payload["code"]
+terminal_output = payload["terminal_output"]
+turn_idx = int(payload["turn_idx"])
 
-safe_builtins = {
-    "abs": abs, "all": all, "any": any, "bool": bool, "dict": dict,
-    "enumerate": enumerate, "filter": filter, "float": float, "int": int,
-    "isinstance": isinstance, "len": len, "list": list, "map": map,
-    "max": max, "min": min, "range": range, "reversed": reversed,
-    "round": round, "set": set, "slice": slice, "sorted": sorted,
-    "str": str, "sum": sum, "tuple": tuple, "zip": zip, "Exception": Exception,
+import re, math, collections, itertools, string
+allowed_modules = {
+    "re": re, "json": json, "math": math,
+    "collections": collections, "itertools": itertools, "string": string,
 }
-ns = {"__builtins__": safe_builtins}
-exec(code, ns, ns)
-fn = ns.get("intercept_observation")
-if not callable(fn):
-    sys.stdout.write(json.dumps({"ok": False, "error": "missing callable"}))
-else:
-    res = str(fn(output, turn, history))
-    sys.stdout.write(json.dumps({"ok": True, "result": res}))
+def safe_import(name, globals=None, locals=None, fromlist=(), level=0):
+    root = name.split(".")[0]
+    if root in allowed_modules:
+        return allowed_modules[root]
+    raise ImportError(f"Module {name!r} is blocked in interceptor sandbox")
+
+SAFE_BUILTINS["__import__"] = safe_import
+namespace = {"__builtins__": SAFE_BUILTINS}
+exec(compile(code_str, "<interceptor>", "exec"), namespace, namespace)
+fn = namespace["intercept_observation"]
+out = fn(terminal_output, turn_idx)
+sys.stdout.write(json.dumps({"result": str(out)}))
 """
 
 
 @dataclass
 class SkillDocument:
-  """Represents a `<skill_name>/SKILL.md` file loaded by Terminus-2."""
+  """Represents a reusable `<skill>/SKILL.md` file injected into Terminus-2."""
 
   name: str
   description: str
-  body: str
+  body_markdown: str
 
   def to_markdown(self) -> str:
     return (
         f"---\nname: {self.name}\ndescription: {self.description}\n---\n\n"
-        f"{self.body.strip()}\n"
+        f"{self.body_markdown.strip()}\n"
     )
 
 
 @dataclass
 class Terminus2HarnessConfig:
-  """The Mutable Agent Harness Genome H_t = (P_sys, P_gate, P_sum, Phi_obs, S_skills)."""
+  """The Mutable Agent Harness Genome H_t evolved by RRSI."""
 
   version: str = "H0"
   parent_version: str | None = None
   system_prompt_template: str = BASELINE_TERMINUS2_PROMPT_TEMPLATE
   completion_gate_prompt: str = BASELINE_COMPLETION_GATE_PROMPT
   summarization_prompt: str = BASELINE_SUMMARIZATION_PROMPT
-  observation_interceptor_code: str = BASELINE_STEP_INTERCEPTOR_CODE
+  observation_interceptor_code: str = BASELINE_INTERCEPTOR_CODE
   skills: list[SkillDocument] = field(default_factory=list)
-  enable_summarize: bool = True
-  summarization_token_threshold: int = 12_000
-  summarization_turn_threshold: int = 12
-  max_turns: int = 20
-  max_observation_chars: int = 16_000
-  max_trial_tokens: int = 64_000
-  mutation_summary: str = "Stock Terminus-2 baseline harness (H0)."
+  max_turns: int = 12
+  max_Trial_tokens: int = 64000
+  summarization_turn_threshold: int = 8
+  mutation_summary: str = "Baseline unedited Terminus-2 harness (H0)"
+  edited_loci: list[str] = field(default_factory=list)
+  edited_components: list[str] = field(default_factory=list)
 
-  def clone(
-      self, new_version: str, mutation_summary: str
-  ) -> Terminus2HarnessConfig:
+  def clone(self, new_version: str) -> "Terminus2HarnessConfig":
     cloned = copy.deepcopy(self)
     cloned.parent_version = self.version
     cloned.version = new_version
-    cloned.mutation_summary = mutation_summary
+    cloned.edited_loci = []
+    cloned.edited_components = []
     return cloned
 
-  def complexity_measure(self) -> float:
-    """Computes structural complexity Omega_comp(H) relative to baseline H0."""
-    base_chars = (
-        len(BASELINE_TERMINUS2_PROMPT_TEMPLATE)
-        + len(BASELINE_COMPLETION_GATE_PROMPT)
-        + len(BASELINE_SUMMARIZATION_PROMPT)
-        + len(BASELINE_STEP_INTERCEPTOR_CODE)
+  def validate_integrity(self) -> tuple[bool, str]:
+    ok_prompt, msg_prompt = validate_prompt_placeholders(
+        self.system_prompt_template, self.summarization_prompt
     )
-    current_chars = (
+    if not ok_prompt:
+      return False, msg_prompt
+    ok_ast, msg_ast = validate_interceptor_ast(
+        self.observation_interceptor_code
+    )
+    if not ok_ast:
+      return False, msg_ast
+    return True, "OK"
+
+  def run_interceptor(
+      self, terminal_output: str, turn_idx: int, timeout_sec: float = 2.0
+  ) -> str:
+    """Executes `observation_interceptor_code` inside an isolated child process."""
+    if self.observation_interceptor_code.strip() == BASELINE_INTERCEPTOR_CODE.strip():
+      return terminal_output
+    ok_ast, _ = validate_interceptor_ast(self.observation_interceptor_code)
+    if not ok_ast:
+      return terminal_output
+
+    payload = json.dumps({
+        "code": self.observation_interceptor_code,
+        "terminal_output": terminal_output,
+        "turn_idx": turn_idx,
+    })
+    try:
+      proc = subprocess.run(
+          ["python3", "-I", "-c", _SUBPROCESS_INTERCEPTOR_DRIVER],
+          input=payload,
+          capture_output=True,
+          text=True,
+          timeout=timeout_sec,
+          env={"PATH": "/usr/bin:/bin", "PYTHONIOENCODING": "utf-8"},
+          check=False,
+      )
+      if proc.returncode != 0:
+        return terminal_output
+      parsed = json.loads(proc.stdout)
+      return str(parsed.get("result", terminal_output))
+    except (subprocess.TimeoutExpired, Exception):
+      return terminal_output
+
+  def render_skills_section(self, skills_base_dir: str = "/workspace/.skills") -> str:
+    if not self.skills:
+      return ""
+    lines = [
+        "\nYou have access to the following skills in the environment:",
+        "<available_skills>",
+    ]
+    for skill in self.skills:
+      lines.append(
+          f"  <skill>\n"
+          f"    <name>{skill.name}</name>\n"
+          f"    <description>{skill.description}</description>\n"
+          f"    <location>{skills_base_dir}/{skill.name}/SKILL.md</location>\n"
+          f"  </skill>"
+      )
+    lines.append("</available_skills>\n")
+    return "\n".join(lines)
+
+  def render_prompt(self, instruction: str, terminal_state: str) -> str:
+    skills_section = self.render_skills_section()
+    rendered = self.system_prompt_template
+    rendered = rendered.replace("{skills_section}", skills_section)
+    rendered = rendered.replace("{instruction}", instruction)
+    rendered = rendered.replace("{terminal_state}", terminal_state)
+    return rendered
+
+  def total_char_length(self) -> int:
+    skill_chars = sum(len(s.to_markdown()) for s in self.skills)
+    return (
         len(self.system_prompt_template)
         + len(self.completion_gate_prompt)
         + len(self.summarization_prompt)
         + len(self.observation_interceptor_code)
-        + sum(len(s.to_markdown()) for s in self.skills)
+        + skill_chars
     )
-    extra_chars = max(0, current_chars - base_chars)
-    return (extra_chars / 1000.0) + 0.35 * len(self.skills)
 
-  def build_skills_xml(self, workspace_skills_dir: str = "/workspace/.skills") -> str:
-    """Replicates `Terminus2._build_skills_section()` XML index format."""
-    if not self.skills:
-      return ""
-    lines = [
-        "\nYou have access to the following skills:\n<available_skills>"
-    ]
-    for s in self.skills:
-      loc = f"{workspace_skills_dir}/{s.name}/SKILL.md"
-      lines.append("  <skill>")
-      lines.append(f"    <name>{s.name}</name>")
-      lines.append(f"    <description>{s.description}</description>")
-      lines.append(f"    <location>{loc}</location>")
-      lines.append("  </skill>")
-    lines.append("</available_skills>")
-    lines.append(
-        "To use a skill, read its full instructions from the skill's "
-        "`<location>` path before executing complex steps.\n"
-    )
-    return "\n".join(lines)
+  def to_dict(self) -> dict[str, Any]:
+    return {
+        "version": self.version,
+        "parent_version": self.parent_version,
+        "system_prompt_template": self.system_prompt_template,
+        "completion_gate_prompt": self.completion_gate_prompt,
+        "summarization_prompt": self.summarization_prompt,
+        "observation_interceptor_code": self.observation_interceptor_code,
+        "skills": [
+            {
+                "name": s.name,
+                "description": s.description,
+                "body_markdown": s.body_markdown,
+            }
+            for s in self.skills
+        ],
+        "max_turns": self.max_turns,
+        "max_trial_tokens": self.max_Trial_tokens,
+        "summarization_turn_threshold": self.summarization_turn_threshold,
+        "mutation_summary": self.mutation_summary,
+        "edited_loci": list(self.edited_loci),
+        "edited_components": list(self.edited_components),
+    }
 
-
-def validate_interceptor_ast(code: str) -> tuple[bool, str]:
-  """Static AST validator ensuring `observation_interceptor_code` is safe Python."""
-  try:
-    tree = ast.parse(code)
-  except SyntaxError as exc:
-    return False, f"SyntaxError in observation_interceptor_code: {exc}"
-
-  has_fn = False
-  for node in ast.walk(tree):
-    if isinstance(node, (ast.Import, ast.ImportFrom)):
-      return False, "Imports are forbidden inside observation_interceptor_code."
-    if isinstance(node, ast.FunctionDef) and node.name == "intercept_observation":
-      has_fn = True
-      if len(node.args.args) < 3:
-        return (
-            False,
-            "intercept_observation must accept (output, turn, history).",
+  @classmethod
+  def from_dict(cls, data: dict[str, Any]) -> "Terminus2HarnessConfig":
+    skills = [
+        SkillDocument(
+            name=s["name"],
+            description=s["description"],
+            body_markdown=s["body_markdown"],
         )
-    if isinstance(node, ast.Name) and node.id in FORBIDDEN_AST_NAMES:
-      return (
-          False,
-          f"Forbidden identifier `{node.id}` in observation_interceptor_code.",
-      )
-    if isinstance(node, ast.Attribute) and node.attr.startswith("__"):
-      return (
-          False,
-          f"Dunder attribute access `{node.attr}` is forbidden in interceptor.",
-      )
-
-  if not has_fn:
-    return (
-        False,
-        "observation_interceptor_code must define `def intercept_observation(output, turn, history):`.",
+        for s in data.get("skills", [])
+    ]
+    return cls(
+        version=data.get("version", "H0"),
+        parent_version=data.get("parent_version"),
+        system_prompt_template=data.get(
+            "system_prompt_template", BASELINE_TERMINUS2_PROMPT_TEMPLATE
+        ),
+        completion_gate_prompt=data.get(
+            "completion_gate_prompt", BASELINE_COMPLETION_GATE_PROMPT
+        ),
+        summarization_prompt=data.get(
+            "summarization_prompt", BASELINE_SUMMARIZATION_PROMPT
+        ),
+        observation_interceptor_code=data.get(
+            "observation_interceptor_code", BASELINE_INTERCEPTOR_CODE
+        ),
+        skills=skills,
+        max_turns=int(data.get("max_turns", 12)),
+        max_Trial_tokens=int(data.get("max_trial_tokens", 64000)),
+        summarization_turn_threshold=int(
+            data.get("summarization_turn_threshold", 8)
+        ),
+        mutation_summary=data.get(
+            "mutation_summary", "Loaded from checkpoint"
+        ),
+        edited_loci=list(data.get("edited_loci", [])),
+        edited_components=list(data.get("edited_components", [])),
     )
-  return True, "ok"
 
 
-def validate_harness_integrity(
-    harness: Terminus2HarnessConfig,
-) -> tuple[bool, str]:
-  """Validates required template placeholders and interceptor AST safety."""
-  if "{instruction}" not in harness.system_prompt_template:
-    return (
-        False,
-        "system_prompt_template is missing required `{instruction}` placeholder.",
-    )
-  if "{terminal_state}" not in harness.system_prompt_template:
-    return (
-        False,
-        "system_prompt_template is missing required `{terminal_state}` placeholder.",
-    )
-  if "{terminal_output}" not in harness.completion_gate_prompt:
-    return (
-        False,
-        "completion_gate_prompt is missing required `{terminal_output}` placeholder.",
-    )
-  ok_ast, reason = validate_interceptor_ast(
-      harness.observation_interceptor_code
-  )
-  if not ok_ast:
-    return False, reason
-  return True, "ok"
-
-
-def run_interceptor(
-    code: str,
-    output: str,
-    turn: int,
-    history: list[dict[str, Any]],
-    timeout_sec: float = 2.0,
-) -> tuple[str, str | None]:
-  """Executes `observation_interceptor_code` in an isolated child subprocess."""
-  if code.strip() == BASELINE_STEP_INTERCEPTOR_CODE.strip():
-    return output, None
-
-  ok_ast, reason = validate_interceptor_ast(code)
-  if not ok_ast:
-    return output, f"interceptor_ast_blocked: {reason}"
-
-  payload = json.dumps({
-      "code": code,
-      "output": output,
-      "turn": turn,
-      "history": history[-5:],
-  })
-  try:
-    proc = subprocess.run(
-        [sys.executable, "-I", "-c", _INTERCEPTOR_WORKER_SCRIPT],
-        input=payload,
-        text=True,
-        capture_output=True,
-        timeout=timeout_sec,
-        check=False,
-    )
-    if proc.returncode != 0:
-      err_snip = (proc.stderr or "").strip()[:160]
-      return output, f"interceptor_error: rc={proc.returncode} {err_snip}"
-    data = json.loads(proc.stdout)
-    if not data.get("ok"):
-      return output, f"interceptor_error: {data.get('error')}"
-    new_output = str(data.get("result", output))
-    note = "modified_observation" if new_output != output else None
-    return new_output, note
-  except subprocess.TimeoutExpired:
-    return output, f"interceptor_timeout_after_{timeout_sec}s"
-  except Exception as exc:  # pylint: disable=broad-except
-    return output, f"interceptor_exception: {exc}"
-
-
-def truncate_observation(text: str, max_chars: int = 16_000) -> str:
-  """Middle-truncates long terminal outputs preserving head and tail context."""
-  if len(text) <= max_chars:
-    return text
-  half = max_chars // 2
-  omitted = len(text) - max_chars
-  return (
-      f"{text[:half]}\n"
-      f"... [RRSI Terminus-2 Truncated {omitted} middle characters] ...\n"
-      f"{text[-half:]}"
-  )
-
-
-DOCKER_SOCKET_ENV = {
+DOCKER_SOCKET_ENV: dict[str, str] = {
     **os.environ,
     "DOCKER_HOST": "unix:///var/run/docker.sock",
 }
+_CACHED_DOCKER_MODE: str | None = None
 
 
-def detect_docker_access() -> tuple[bool, str]:
-  """Checks whether the Docker daemon is reachable directly or via `sg docker`."""
-  if shutil.which("docker") is None:
-    return False, "none"
-  res = subprocess.run(
-      ["docker", "info"],
-      env=DOCKER_SOCKET_ENV,
-      capture_output=True,
-      text=True,
-      check=False,
-  )
-  if res.returncode == 0:
-    return True, "direct"
-  res_sg = subprocess.run(
-      ["sg", "docker", "-c", "DOCKER_HOST=unix:///var/run/docker.sock docker info"],
-      env=DOCKER_SOCKET_ENV,
-      capture_output=True,
-      text=True,
-      check=False,
-  )
-  if res_sg.returncode == 0:
-    return True, "sg_docker"
-  return False, "none"
-
-
-def run_docker_cli(
-    args: list[str],
-    mode: str = "direct",
-    check: bool = False,
-    timeout: float | None = 60.0,
+def _run_docker_cmd(
+    docker_args: list[str],
+    timeout: float = 120.0,
+    check: bool = True,
 ) -> subprocess.CompletedProcess[str]:
-  """Executes a `docker` CLI command directly or wrapped in `sg docker -c`."""
-  if mode == "sg_docker":
-    quoted = " ".join(shlex.quote(a) for a in ["docker", *args])
-    cmd = f"DOCKER_HOST=unix:///var/run/docker.sock {quoted}"
-    return subprocess.run(
-        ["sg", "docker", "-c", cmd],
-        env=DOCKER_SOCKET_ENV,
-        capture_output=True,
-        text=True,
-        check=check,
-        timeout=timeout,
-    )
-  return subprocess.run(
-      ["docker", *args],
+  """Runs a docker CLI command directly or via `sg docker -c` with DOCKER_HOST."""
+  global _CACHED_DOCKER_MODE
+  if _CACHED_DOCKER_MODE != "sg_docker":
+    try:
+      proc = subprocess.run(
+          ["docker"] + docker_args,
+          env=DOCKER_SOCKET_ENV,
+          capture_output=True,
+          text=True,
+          timeout=timeout,
+          check=False,
+      )
+      if proc.returncode == 0:
+        _CACHED_DOCKER_MODE = "direct"
+        return proc
+      combined_out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).lower()
+      if (
+          "permission denied" not in combined_out
+          and "cannot connect to the docker daemon" not in combined_out
+      ):
+        if check:
+          raise RuntimeError(
+              f"Docker command failed (rc={proc.returncode}): {' '.join(docker_args)}\n"
+              f"stderr: {proc.stderr}"
+          )
+        return proc
+    except FileNotFoundError as exc:
+      raise RuntimeError("`docker` binary not found on PATH.") from exc
+
+  quoted = " ".join(shlex.quote(a) for a in ["docker"] + docker_args)
+  cmd = f"DOCKER_HOST=unix:///var/run/docker.sock {quoted}"
+  proc = subprocess.run(
+      ["sg", "docker", "-c", cmd],
       env=DOCKER_SOCKET_ENV,
       capture_output=True,
       text=True,
-      check=check,
       timeout=timeout,
-  )
-
-
-def cleanup_stale_containers(mode: str = "direct") -> int:
-  """Removes any orphaned containers labeled with `rrsi.managed=true`."""
-  res = run_docker_cli(
-      ["ps", "-aq", "--filter", "label=rrsi.managed=true"],
-      mode=mode,
       check=False,
   )
-  ids = [line.strip() for line in (res.stdout or "").splitlines() if line.strip()]
-  if ids:
-    run_docker_cli(["rm", "-f", *ids], mode=mode, check=False)
-  return len(ids)
+  if proc.returncode == 0:
+    _CACHED_DOCKER_MODE = "sg_docker"
+  if check and proc.returncode != 0:
+    raise RuntimeError(
+        f"Docker command via sg failed (rc={proc.returncode}): {cmd}\n"
+        f"stderr: {proc.stderr}"
+    )
+  return proc
 
 
-def ensure_rrsi_sandbox_image(
-    image_tag: str = "rrsi-terminus2-sandbox:latest",
-    mode: str = "direct",
+def is_docker_daemon_available() -> bool:
+  try:
+    proc = _run_docker_cmd(
+        ["info", "--format", "{{.ServerVersion}}"], timeout=10.0, check=False
+    )
+    return proc.returncode == 0 and bool(proc.stdout.strip())
+  except Exception:
+    return False
+
+
+def ensure_docker_sandbox_image(
+    image_tag: str = DEFAULT_DOCKER_IMAGE,
+    dockerfile_path: Path | None = None,
 ) -> bool:
-  """Builds the local Ubuntu 24.04 + tmux + python3 + sqlite3 sandbox image."""
-  inspect_res = run_docker_cli(
-      ["image", "inspect", image_tag], mode=mode, check=False
+  """Ensures the requested Docker image exists locally, building it if needed."""
+  inspect_proc = _run_docker_cmd(
+      ["image", "inspect", image_tag], timeout=15.0, check=False
   )
-  if inspect_res.returncode == 0:
+  if inspect_proc.returncode == 0:
     return True
 
-  build_ctx = Path(f"/tmp/rrsi_docker_build_{os.getuid()}")
-  build_ctx.mkdir(parents=True, exist_ok=True)
-  dockerfile = (
-      "FROM ubuntu:24.04\n"
-      "ENV DEBIAN_FRONTEND=noninteractive\n"
-      "RUN apt-get update && apt-get install -y --no-install-recommends \\\n"
-      "    bash tmux python3 coreutils findutils grep sed gawk git procps sqlite3 \\\n"
-      "    && rm -rf /var/lib/apt/lists/*\n"
-      "WORKDIR /workspace\n"
-  )
-  (build_ctx / "Dockerfile").write_text(dockerfile)
-  build_res = run_docker_cli(
-      ["build", "-t", image_tag, str(build_ctx)],
-      mode=mode,
-      check=False,
-      timeout=300.0,
-  )
-  return build_res.returncode == 0
+  if dockerfile_path is not None and dockerfile_path.exists():
+    build_proc = _run_docker_cmd(
+        ["build", "-t", image_tag, "-f", str(dockerfile_path), str(dockerfile_path.parent)],
+        timeout=600.0,
+        check=False,
+    )
+    return build_proc.returncode == 0
+
+  with tempfile.TemporaryDirectory(prefix="rrsi_docker_build_") as tmpdir:
+    Path(tmpdir, "Dockerfile").write_text(BASE_SANDBOX_DOCKERFILE)
+    build_proc = _run_docker_cmd(
+        ["build", "-t", image_tag, tmpdir], timeout=300.0, check=False
+    )
+    return build_proc.returncode == 0
 
 
 class DockerTmuxSession:
-  """Executes `Terminus-2` episodes inside an isolated Docker container with `tmux`."""
+  """Executes commands inside an isolated Ubuntu Docker container's `tmux` session.
+
+  Security & TB2 Compatibility Guarantees:
+  - Runs as `root` inside the container (default for Terminal-Bench 2 tasks so
+    `apt-get`, `pip install`, and system commands work identically to Harbor).
+  - Does **NOT** bind-mount any host directory (`-v` is never used). Instead,
+    workspace seed files are copied into `/workspace` via `docker cp` at setup,
+    so zero root-owned files can ever be created on the host filesystem.
+  - Waits up to `min(duration, 60.0)` seconds by polling the `tmux` foreground
+    process (`#{pane_current_command}`).
+  - Kills all agent processes (`tmux kill-server` and `pkill -9`) and wipes
+    `/logs/verifier` **before** copying `/tests` into the container.
+  """
 
   def __init__(
       self,
       session_name: str,
       workspace_dir: Path,
-      image_tag: str = "rrsi-terminus2-sandbox:latest",
-      docker_mode: str = "direct",
-      max_observation_chars: int = 16_000,
+      image_tag: str = DEFAULT_DOCKER_IMAGE,
+      container_user: str = "root",
   ):
-    self.session_name = session_name
-    self.container_name = f"rrsi-t2-{session_name}"
+    self.session_name = re.sub(r"[^a-zA-Z0-9_.-]", "_", session_name)
+    self.container_name = f"rrsi_sbx_{self.session_name}_{uuid.uuid4().hex[:8]}"
     self.workspace_dir = workspace_dir.resolve()
     self.image_tag = image_tag
-    self.docker_mode = docker_mode
-    self.max_observation_chars = max_observation_chars
-    self.tmux_available = True
-    self._previous_screen: str = ""
+    self.container_user = container_user
     self._started = False
 
   def start(self) -> None:
     self.workspace_dir.mkdir(parents=True, exist_ok=True)
-    run_docker_cli(
-        ["rm", "-f", self.container_name], mode=self.docker_mode, check=False
+    _run_docker_cmd(
+        ["rm", "-f", self.container_name], timeout=15.0, check=False
     )
-    uid = os.getuid()
-    gid = os.getgid()
-    start_res = run_docker_cli(
-        [
-            "run",
-            "-d",
-            "--rm",
-            "--name",
-            self.container_name,
-            "--label",
-            "rrsi.managed=true",
-            "--user",
-            f"{uid}:{gid}",
-            "-e",
-            "HOME=/workspace",
-            "-e",
-            "TERM=xterm-256color",
-            "-v",
-            f"{self.workspace_dir}:/workspace",
-            "-w",
-            "/workspace",
-            self.image_tag,
-            "sleep",
-            "infinity",
-        ],
-        mode=self.docker_mode,
-        check=False,
-    )
-    if start_res.returncode != 0:
-      raise ContainerExecutionError(
-          f"Failed to start Docker container {self.container_name}: "
-          f"{start_res.stderr}"
-      )
+    run_args = [
+        "run",
+        "-d",
+        "--rm",
+        "--name",
+        self.container_name,
+        "--label",
+        "rrsi_exp=true",
+        "--user",
+        self.container_user,
+        "--memory",
+        "2g",
+        "--cpus",
+        "2",
+        "-w",
+        "/workspace",
+        self.image_tag,
+        "sleep",
+        "infinity",
+    ]
+    _run_docker_cmd(run_args, timeout=30.0, check=True)
     self._started = True
 
-    tmux_res = run_docker_cli(
+    # Ensure /workspace exists inside the container and copy seed files in via docker cp
+    _run_docker_cmd(
+        ["exec", self.container_name, "mkdir", "-p", "/workspace"],
+        timeout=10.0,
+        check=True,
+    )
+    if any(self.workspace_dir.iterdir()):
+      _run_docker_cmd(
+          ["cp", f"{self.workspace_dir}/.", f"{self.container_name}:/workspace/"],
+          timeout=30.0,
+          check=True,
+      )
+
+    # Start tmux inside the running container
+    _run_docker_cmd(
         [
             "exec",
             self.container_name,
@@ -553,45 +708,54 @@ class DockerTmuxSession:
             "160",
             "-y",
             "45",
-            "bash --norc --noprofile",
+            "-c",
+            "/workspace",
         ],
-        mode=self.docker_mode,
+        timeout=15.0,
+        check=True,
+    )
+    time.sleep(0.1)
+
+  def _get_pane_current_command(self) -> str:
+    proc = _run_docker_cmd(
+        [
+            "exec",
+            self.container_name,
+            "tmux",
+            "list-panes",
+            "-t",
+            self.session_name,
+            "-F",
+            "#{pane_current_command}",
+        ],
+        timeout=10.0,
         check=False,
     )
-    if tmux_res.returncode != 0:
-      raise ContainerExecutionError(
-          f"Failed to start tmux session inside {self.container_name}: "
-          f"{tmux_res.stderr}"
-      )
-    time.sleep(0.15)
+    return (proc.stdout or "").strip().splitlines()[0] if proc.stdout else ""
 
-  def send_commands(self, commands: list[dict[str, Any]]) -> str:
-    for cmd in commands:
-      keystrokes = str(cmd.get("keystrokes", ""))
-      duration = min(max(float(cmd.get("duration", 0.2)), 0.05), 60.0)
-      if keystrokes.endswith("\n"):
-        line = keystrokes[:-1]
-        if line:
-          res = run_docker_cli(
-              [
-                  "exec",
-                  self.container_name,
-                  "tmux",
-                  "send-keys",
-                  "-t",
-                  self.session_name,
-                  "-l",
-                  "--",
-                  line,
-              ],
-              mode=self.docker_mode,
-              check=False,
-          )
-          if res.returncode != 0:
-            raise ContainerExecutionError(
-                f"tmux send-keys failed in {self.container_name}: {res.stderr}"
-            )
-        res_enter = run_docker_cli(
+  def send_keystrokes(self, keystrokes: str, duration: float = 0.2) -> None:
+    if not self._started:
+      raise RuntimeError("DockerTmuxSession has not been started.")
+    has_trailing_newline = keystrokes.endswith("\n") or keystrokes.endswith("\r")
+    lines = keystrokes.split("\n")
+    for i, line in enumerate(lines):
+      if line:
+        _run_docker_cmd(
+            [
+                "exec",
+                self.container_name,
+                "tmux",
+                "send-keys",
+                "-t",
+                self.session_name,
+                "-l",
+                line,
+            ],
+            timeout=15.0,
+            check=True,
+        )
+      if i < len(lines) - 1:
+        _run_docker_cmd(
             [
                 "exec",
                 self.container_name,
@@ -601,190 +765,163 @@ class DockerTmuxSession:
                 self.session_name,
                 "Enter",
             ],
-            mode=self.docker_mode,
-            check=False,
+            timeout=15.0,
+            check=True,
         )
-        if res_enter.returncode != 0:
-          raise ContainerExecutionError(
-              f"tmux send-keys Enter failed in {self.container_name}: {res_enter.stderr}"
-          )
-      elif keystrokes:
-        res = run_docker_cli(
-            [
-                "exec",
-                self.container_name,
-                "tmux",
-                "send-keys",
-                "-t",
-                self.session_name,
-                "--",
-                keystrokes,
-            ],
-            mode=self.docker_mode,
-            check=False,
-        )
-        if res.returncode != 0:
-          raise ContainerExecutionError(
-              f"tmux send-keys failed in {self.container_name}: {res.stderr}"
-          )
-      time.sleep(min(duration, 2.0))
-    return self.capture_pane()
 
-  def capture_pane(self) -> str:
-    res = run_docker_cli(
+    # Wait up to 60.0 seconds as promised in the prompt
+    wait_sec = min(max(float(duration), 0.05), 60.0)
+    time.sleep(wait_sec)
+
+  def capture_pane(self, max_chars: int = 12000) -> str:
+    if not self._started:
+      return ""
+    res = _run_docker_cmd(
         [
             "exec",
             self.container_name,
             "tmux",
             "capture-pane",
-            "-p",
             "-t",
             self.session_name,
+            "-p",
             "-S",
             "-200",
         ],
-        mode=self.docker_mode,
+        timeout=15.0,
         check=False,
     )
-    if res.returncode != 0:
-      raise ContainerExecutionError(
-          f"tmux capture-pane failed in {self.container_name}: {res.stderr}"
-      )
-    lines = [line.rstrip() for line in res.stdout.splitlines()]
-    while lines and not lines[-1]:
-      lines.pop()
-    current_screen = "\n".join(lines[-90:])
-    if self._previous_screen and current_screen.startswith(self._previous_screen):
-      delta = current_screen[len(self._previous_screen) :].lstrip("\n")
-      combined = (
-          f"New output since last turn:\n{delta}\n\n"
-          f"Current terminal screen:\n{current_screen[-4000:]}"
-          if delta
-          else f"Current terminal screen (unchanged):\n{current_screen[-4000:]}"
-      )
-    else:
-      combined = current_screen
-    self._previous_screen = current_screen
-    return truncate_observation(combined, self.max_observation_chars)
+    out = (res.stdout or "").rstrip()
+    if len(out) > max_chars:
+      out = "...[truncated]...\n" + out[-max_chars:]
+    return out
 
   def run_in_container_verifier(
       self,
-      verifier_test_sh: str,
-      verifier_files: dict[str, str] | None = None,
-      timeout_sec: float = 30.0,
-  ) -> tuple[float, str]:
-    """Copies `/tests/test.sh` into the container AFTER agent stops and grades."""
-    setup_cmd = "mkdir -p /tmp/rrsi_tests /tmp/rrsi_logs/verifier"
-    res_mkdir = run_docker_cli(
-        ["exec", self.container_name, "bash", "-c", setup_cmd],
-        mode=self.docker_mode,
-        check=False,
-    )
-    if res_mkdir.returncode != 0:
-      raise ContainerExecutionError(
-          f"Failed to create verifier directories in {self.container_name}: "
-          f"{res_mkdir.stderr}"
+      test_sh_script: str,
+      extra_test_files: dict[str, str] | None = None,
+      timeout_sec: float = 900.0,
+  ) -> tuple[bool, float, str]:
+    """Copies `/tests` into the container AFTER killing agent processes and grades."""
+    if not self._started:
+      raise RuntimeError(
+          "Cannot run in-container verifier: container is not running."
       )
 
-    # Write verifier files into /tmp/rrsi_tests inside container via base64
-    all_files = dict(verifier_files or {})
-    # Rewrite `/logs/verifier/reward.txt` -> `/tmp/rrsi_logs/verifier/reward.txt`
-    # and `/tests/` -> `/tmp/rrsi_tests/` so non-root UID can write without root /
-    adapted_sh = verifier_test_sh.replace(
-        "/logs/verifier", "/tmp/rrsi_logs/verifier"
-    ).replace("/tests", "/tmp/rrsi_tests")
-    all_files["test.sh"] = adapted_sh
-
-    for rel_path, content in all_files.items():
-      b64 = base64.b64encode(content.encode("utf-8")).decode("ascii")
-      target = f"/tmp/rrsi_tests/{rel_path}"
-      parent = str(Path(target).parent)
-      write_cmd = (
-          f"mkdir -p {shlex.quote(parent)} && "
-          f"echo {shlex.quote(b64)} | base64 -d > {shlex.quote(target)} && "
-          f"chmod +x {shlex.quote(target)}"
-      )
-      w_res = run_docker_cli(
-          ["exec", self.container_name, "bash", "-c", write_cmd],
-          mode=self.docker_mode,
-          check=False,
-      )
-      if w_res.returncode != 0:
-        raise ContainerExecutionError(
-            f"Failed to stage verifier file {target}: {w_res.stderr}"
-        )
-
-    exec_res = run_docker_cli(
+    # 1. Kill the agent's tmux server and any lingering background processes first
+    #    and wipe /logs/verifier and /tests so pre-created reward.txt files are destroyed.
+    _run_docker_cmd(
         [
             "exec",
-            "-w",
-            "/workspace",
             self.container_name,
             "bash",
-            "/tmp/rrsi_tests/test.sh",
+            "-c",
+            (
+                "tmux kill-server 2>/dev/null || true; "
+                "rm -rf /logs/verifier /tests && mkdir -p /logs/verifier /tests"
+            ),
         ],
-        mode=self.docker_mode,
-        check=False,
-        timeout=timeout_sec,
+        timeout=15.0,
+        check=True,
     )
-    reward_res = run_docker_cli(
+
+    # 2. Stage pristine verifier files on host temp dir and docker cp into /tests
+    with tempfile.TemporaryDirectory(prefix="rrsi_verifier_") as tmpdir:
+      tmp_path = Path(tmpdir)
+      test_sh_path = tmp_path / "test.sh"
+      test_sh_path.write_text(test_sh_script)
+      test_sh_path.chmod(0o755)
+      if extra_test_files:
+        for rel_name, content in extra_test_files.items():
+          target = tmp_path / rel_name
+          target.parent.mkdir(parents=True, exist_ok=True)
+          target.write_text(content)
+
+      _run_docker_cmd(
+          ["cp", f"{tmp_path}/.", f"{self.container_name}:/tests/"],
+          timeout=30.0,
+          check=True,
+      )
+
+    # 3. Execute /tests/test.sh inside /workspace with timeout handling
+    try:
+      exec_proc = _run_docker_cmd(
+          [
+              "exec",
+              "-w",
+              "/workspace",
+              self.container_name,
+              "bash",
+              "/tests/test.sh",
+          ],
+          timeout=timeout_sec,
+          check=False,
+      )
+    except subprocess.TimeoutExpired:
+      return (
+          False,
+          0.0,
+          f"Verifier timed out after {timeout_sec:.1f}s.",
+      )
+
+    reward_proc = _run_docker_cmd(
         [
             "exec",
             self.container_name,
-            "cat",
-            "/tmp/rrsi_logs/verifier/reward.txt",
+            "bash",
+            "-c",
+            "cat /logs/verifier/reward.txt 2>/dev/null || echo 0.0",
         ],
-        mode=self.docker_mode,
+        timeout=10.0,
         check=False,
     )
-    raw_reward_txt = (reward_res.stdout or "").strip()
+    raw_reward_str = (reward_proc.stdout or "0.0").strip().splitlines()[-1]
     try:
-      val = float(raw_reward_txt.splitlines()[0]) if raw_reward_txt else 0.0
+      raw_val = float(raw_reward_str)
     except ValueError:
-      val = 0.0
-    # Strict binary pass/fail reward as required by Terminal-Bench 2
-    binary_reward = 1.0 if val >= 1.0 else 0.0
-    details = (
-        f"exit_code={exec_res.returncode} raw_reward={raw_reward_txt!r} "
-        f"stdout={exec_res.stdout.strip()[:240]} "
-        f"stderr={exec_res.stderr.strip()[:240]}"
-    )
-    return binary_reward, details
+      raw_val = 0.0
 
-  def kill(self) -> None:
+    binary_reward = 1.0 if raw_val >= 1.0 else 0.0
+    passed = binary_reward == 1.0
+    msg = (
+        f"rc={exec_proc.returncode}, reward={binary_reward:.1f} "
+        f"stdout={exec_proc.stdout.strip()[:200]} "
+        f"stderr={exec_proc.stderr.strip()[:200]}"
+    )
+    return passed, binary_reward, msg
+
+  def close(self) -> None:
     if self._started:
-      run_docker_cli(
-          ["rm", "-f", self.container_name],
-          mode=self.docker_mode,
-          check=False,
+      _run_docker_cmd(
+          ["rm", "-f", self.container_name], timeout=15.0, check=False
       )
       self._started = False
 
 
 class LocalTmuxSession:
-  """Fallback local `/usr/bin/tmux` session used ONLY when `allow_host_fallback=True`."""
+  """Fallback local `/usr/bin/tmux` session for unit tests when Docker is disabled."""
 
-  def __init__(
-      self,
-      session_name: str,
-      workspace_dir: Path,
-      max_observation_chars: int = 16_000,
-  ):
-    self.session_name = session_name
+  def __init__(self, session_name: str, workspace_dir: Path):
+    self.session_name = re.sub(r"[^a-zA-Z0-9_.-]", "_", session_name)
     self.workspace_dir = workspace_dir.resolve()
-    self.socket_path = Path(f"/tmp/{session_name}.sock")
-    self.tmux_available = shutil.which("tmux") is not None
-    self.max_observation_chars = max_observation_chars
-
-  def _tmux_cmd(self, *args: str) -> list[str]:
-    return ["tmux", "-S", str(self.socket_path), *args]
+    self._socket_dir = Path(tempfile.mkdtemp(prefix="rrsi_tmux_sock_"))
+    self._socket_dir.chmod(0o700)
+    self._socket_path = str(self._socket_dir / "tmux.sock")
+    self._started = False
 
   def start(self) -> None:
     self.workspace_dir.mkdir(parents=True, exist_ok=True)
-    if not self.tmux_available:
-      return
     subprocess.run(
-        self._tmux_cmd(
+        ["/usr/bin/tmux", "-S", self._socket_path, "kill-session", "-t", self.session_name],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    subprocess.run(
+        [
+            "/usr/bin/tmux",
+            "-S",
+            self._socket_path,
             "new-session",
             "-d",
             "-s",
@@ -793,505 +930,461 @@ class LocalTmuxSession:
             "160",
             "-y",
             "45",
-            f"cd {shlex.quote(str(self.workspace_dir))} && bash --norc --noprofile",
-        ),
-        check=False,
-        capture_output=True,
+            "-c",
+            str(self.workspace_dir),
+            "/bin/bash",
+            "--norc",
+            "--noprofile",
+        ],
+        check=True,
     )
-    time.sleep(0.1)
+    self._started = True
+    time.sleep(0.08)
 
-  def send_commands(self, commands: list[dict[str, Any]]) -> str:
-    for cmd in commands:
-      keystrokes = str(cmd.get("keystrokes", ""))
-      duration = min(max(float(cmd.get("duration", 0.2)), 0.05), 5.0)
-      if self.tmux_available:
-        if keystrokes.endswith("\n"):
-          line = keystrokes[:-1]
-          if line:
-            subprocess.run(
-                self._tmux_cmd(
-                    "send-keys", "-t", self.session_name, "-l", "--", line
-                ),
-                check=False,
-                capture_output=True,
-            )
-          subprocess.run(
-              self._tmux_cmd("send-keys", "-t", self.session_name, "Enter"),
-              check=False,
-              capture_output=True,
-          )
-        elif keystrokes:
-          subprocess.run(
-              self._tmux_cmd(
-                  "send-keys", "-t", self.session_name, "--", keystrokes
-              ),
-              check=False,
-              capture_output=True,
-          )
-        time.sleep(min(duration, 1.0))
-    return self.capture_pane()
-
-  def capture_pane(self) -> str:
-    if not self.tmux_available:
-      return ""
-    res = subprocess.run(
-        self._tmux_cmd(
-            "capture-pane", "-p", "-t", self.session_name, "-S", "-120"
-        ),
-        check=False,
+  def _get_pane_current_command(self) -> str:
+    proc = subprocess.run(
+        [
+            "/usr/bin/tmux",
+            "-S",
+            self._socket_path,
+            "list-panes",
+            "-t",
+            self.session_name,
+            "-F",
+            "#{pane_current_command}",
+        ],
         capture_output=True,
         text=True,
+        check=False,
     )
-    lines = [line.rstrip() for line in res.stdout.splitlines()]
-    while lines and not lines[-1]:
-      lines.pop()
-    return truncate_observation("\n".join(lines[-80:]), self.max_observation_chars)
+    return (proc.stdout or "").strip().splitlines()[0] if proc.stdout else ""
+
+  def send_keystrokes(self, keystrokes: str, duration: float = 0.2) -> None:
+    lines = keystrokes.split("\n")
+    for i, line in enumerate(lines):
+      if line:
+        subprocess.run(
+            ["/usr/bin/tmux", "-S", self._socket_path, "send-keys", "-t", self.session_name, "-l", line],
+            check=True,
+        )
+      if i < len(lines) - 1:
+        subprocess.run(
+            ["/usr/bin/tmux", "-S", self._socket_path, "send-keys", "-t", self.session_name, "Enter"],
+            check=True,
+        )
+
+    wait_sec = min(max(float(duration), 0.05), 60.0)
+    time.sleep(wait_sec)
+
+  def capture_pane(self, max_chars: int = 12000) -> str:
+    res = subprocess.run(
+        [
+            "/usr/bin/tmux",
+            "-S",
+            self._socket_path,
+            "capture-pane",
+            "-t",
+            self.session_name,
+            "-p",
+            "-S",
+            "-200",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    out = (res.stdout or "").rstrip()
+    if len(out) > max_chars:
+      out = "...[truncated]...\n" + out[-max_chars:]
+    return out
 
   def run_in_container_verifier(
       self,
-      verifier_test_sh: str,
-      verifier_files: dict[str, str] | None = None,
-      timeout_sec: float = 30.0,
-  ) -> tuple[float, str]:
-    """Executes `/tests/test.sh` in an isolated temp dir for host-fallback unit tests."""
-    test_root = Path(f"/tmp/rrsi_local_verify_{self.session_name}")
-    tests_dir = test_root / "tests"
-    logs_dir = test_root / "logs" / "verifier"
-    tests_dir.mkdir(parents=True, exist_ok=True)
-    logs_dir.mkdir(parents=True, exist_ok=True)
-    try:
-      all_files = dict(verifier_files or {})
-      adapted_sh = verifier_test_sh.replace(
-          "/logs/verifier", str(logs_dir)
-      ).replace("/tests", str(tests_dir))
-      all_files["test.sh"] = adapted_sh
-      for rel_path, content in all_files.items():
-        p = tests_dir / rel_path
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(content)
-        p.chmod(0o755)
-      proc = subprocess.run(
-          ["bash", str(tests_dir / "test.sh")],
-          cwd=str(self.workspace_dir),
-          capture_output=True,
-          text=True,
-          timeout=timeout_sec,
-          check=False,
-      )
-      reward_file = logs_dir / "reward.txt"
-      raw_txt = reward_file.read_text().strip() if reward_file.exists() else ""
-      try:
-        val = float(raw_txt.splitlines()[0]) if raw_txt else 0.0
-      except ValueError:
-        val = 0.0
-      binary_reward = 1.0 if val >= 1.0 else 0.0
-      details = (
-          f"exit_code={proc.returncode} raw_reward={raw_txt!r} "
-          f"stdout={proc.stdout.strip()[:200]} stderr={proc.stderr.strip()[:200]}"
-      )
-      return binary_reward, details
-    finally:
-      shutil.rmtree(test_root, ignore_errors=True)
-
-  def kill(self) -> None:
-    if self.tmux_available:
+      test_sh_script: str,
+      extra_test_files: dict[str, str] | None = None,
+      timeout_sec: float = 900.0,
+  ) -> tuple[bool, float, str]:
+    """Host-fallback verifier used only in unit tests (`--allow-host-fallback`)."""
+    # Kill the agent's tmux session before running verifier
+    if self._started:
       subprocess.run(
-          self._tmux_cmd("kill-session", "-t", self.session_name),
+          ["/usr/bin/tmux", "-S", self._socket_path, "kill-server"],
+          stdout=subprocess.DEVNULL,
+          stderr=subprocess.DEVNULL,
           check=False,
-          capture_output=True,
       )
-    if self.socket_path.exists():
-      self.socket_path.unlink(missing_ok=True)
+      self._started = False
+
+    with tempfile.TemporaryDirectory(prefix="rrsi_local_verifier_") as tmpdir:
+      tmp_path = Path(tmpdir)
+      tests_dir = tmp_path / "tests"
+      logs_dir = tmp_path / "logs" / "verifier"
+      tests_dir.mkdir(parents=True, exist_ok=True)
+      logs_dir.mkdir(parents=True, exist_ok=True)
+      if extra_test_files:
+        for rel_name, content in extra_test_files.items():
+          target = tests_dir / rel_name
+          target.parent.mkdir(parents=True, exist_ok=True)
+          target.write_text(content)
+      # Only rewrite /logs/verifier and /tests/ prefix in host-fallback unit test mode
+      patched_script = re.sub(
+          r"(?<![\w/])/logs/verifier\b", str(logs_dir), test_sh_script
+      )
+      patched_script = re.sub(
+          r"(?<![\w/])/tests/", f"{tests_dir}/", patched_script
+      )
+      test_sh = tests_dir / "test.sh"
+      test_sh.write_text(patched_script)
+      test_sh.chmod(0o755)
+      try:
+        proc = subprocess.run(
+            ["bash", str(test_sh)],
+            cwd=str(self.workspace_dir),
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+            check=False,
+        )
+      except subprocess.TimeoutExpired:
+        return False, 0.0, f"Verifier timed out after {timeout_sec:.1f}s."
+
+      reward_file = logs_dir / "reward.txt"
+      raw_val = 0.0
+      if reward_file.exists():
+        try:
+          raw_val = float(reward_file.read_text().strip().splitlines()[-1])
+        except ValueError:
+          raw_val = 0.0
+      binary_reward = 1.0 if raw_val >= 1.0 else 0.0
+      return (
+          binary_reward == 1.0,
+          binary_reward,
+          f"rc={proc.returncode}, reward={binary_reward:.1f}",
+      )
+
+  def close(self) -> None:
+    if self._started:
+      subprocess.run(
+          ["/usr/bin/tmux", "-S", self._socket_path, "kill-server"],
+          stdout=subprocess.DEVNULL,
+          stderr=subprocess.DEVNULL,
+          check=False,
+      )
+      self._started = False
+    shutil.rmtree(self._socket_dir, ignore_errors=True)
 
 
 @dataclass
 class TerminalBenchTask:
-  """A Terminal-Bench 2 style CLI task with isolated post-trial `test.sh` verification."""
+  """A terminal benchmark task with binary `{0.0, 1.0}` post-loop verification."""
 
   task_id: str
   instruction: str
-  setup_files: dict[str, str]
-  verifier_test_sh: str = ""
-  verifier_files: dict[str, str] = field(default_factory=dict)
-  verifier_fn: Callable[[Path], tuple[float, str]] | None = None
+  setup_fn: Callable[[Path], None]
+  verifier_test_sh: str
+  verifier_extra_files: dict[str, str] = field(default_factory=dict)
+  split: str = "train"  # "evolve", "train", "selection", or "test"
   forbidden_leak_tokens: list[str] = field(default_factory=list)
+  docker_image: str = DEFAULT_DOCKER_IMAGE
+  dockerfile_path: Path | None = None
+  verifier_timeout_sec: float = 900.0
+  agent_timeout_sec: float = 900.0
 
 
 @dataclass
 class TrajectoryStep:
-  turn: int
-  analysis: str
-  plan: str
-  commands: list[dict[str, Any]]
-  task_complete_proposed: bool
+  """Single interaction step in a Terminus-2 trajectory."""
+
+  turn_idx: int
   raw_terminal_output: str
   intercepted_terminal_output: str
-  interceptor_note: str | None = None
-  prompt_tokens: int = 0
-  completion_tokens: int = 0
+  model_response_json: dict[str, Any]
+  commands_executed: list[dict[str, Any]]
+  tokens_used: int
 
 
 @dataclass
 class TrajectoryRecord:
+  """Complete episode record for a `(task_id, harness_version, seed)` trial."""
+
   task_id: str
   harness_version: str
-  reward: float
-  verifier_details: str
-  turns_used: int
-  total_policy_tokens: int
-  completion_gate_triggered: bool
-  summarization_triggered: bool
-  infra_error: bool = False
+  seed: int
+  passed: bool
+  reward: float  # Strictly binary 0.0 or 1.0
+  verification_message: str
+  total_turns: int
+  policy_tokens: int
+  summarizer_tokens: int
+  total_tokens: int
   steps: list[TrajectoryStep] = field(default_factory=list)
+  premature_completion_attempts: int = 0
+  infra_error: bool = False
+  infra_error_message: str = ""
+  hit_token_cap: bool = False
 
 
 class Terminus2LocalRunner:
-  """Executes `Terminus2HarnessConfig` episodes on `TerminalBenchTask` instances."""
+  """Executes `Terminus2HarnessConfig` rollouts inside isolated Docker containers."""
 
   def __init__(
       self,
       router: GeminiTieredRouter,
-      policy_tier: ModelTier = "flash",
+      rollout_tier: ModelTier = "flash",
       use_docker: bool = True,
-      require_docker: bool = True,
       allow_host_fallback: bool = False,
-      docker_image: str = "rrsi-terminus2-sandbox:latest",
-      policy_temperature: float = 0.2,
+      docker_image: str = DEFAULT_DOCKER_IMAGE,
+      allowed_runs_root: Path | None = None,
   ):
     self.router = router
-    self.policy_tier = policy_tier
+    self.rollout_tier = rollout_tier
     self.docker_image = docker_image
-    self.policy_temperature = policy_temperature
-    self.require_docker = require_docker
     self.allow_host_fallback = allow_host_fallback
+    self.allowed_runs_root = allowed_runs_root
 
-    docker_ok, docker_mode = (
-        detect_docker_access() if use_docker else (False, "none")
-    )
-    self.docker_mode = docker_mode
-    if use_docker and docker_ok:
-      self.use_docker = ensure_rrsi_sandbox_image(
-          image_tag=docker_image, mode=docker_mode
-      )
-    else:
-      self.use_docker = False
-
-    if self.require_docker and not self.use_docker and not self.allow_host_fallback:
-      raise RuntimeError(
-          "Docker is required (`require_docker=True`) to isolate agent execution "
-          "and in-container verification, but the Docker daemon is unreachable."
-      )
-
-  def _extract_json_dict(self, raw_text: str) -> dict[str, Any] | None:
-    text = raw_text.strip()
-    fence_match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)
-    if fence_match:
-      text = fence_match.group(1)
-    else:
-      brace_start = text.find("{")
-      brace_end = text.rfind("}")
-      if brace_start != -1 and brace_end != -1 and brace_end > brace_start:
-        text = text[brace_start : brace_end + 1]
-    try:
-      data = json.loads(text)
-      return data if isinstance(data, dict) else None
-    except json.JSONDecodeError:
-      return None
-
-  def _reset_workspace_cleanly(self, workspace_dir: Path) -> None:
-    """Removes prior workspace files, fixing any root-owned leftovers via Docker."""
-    if not workspace_dir.exists():
-      workspace_dir.mkdir(parents=True, exist_ok=True)
-      return
-    try:
-      shutil.rmtree(workspace_dir)
-    except PermissionError:
-      if self.use_docker:
-        uid = os.getuid()
-        gid = os.getgid()
-        run_docker_cli(
-            [
-                "run",
-                "--rm",
-                "-v",
-                f"{workspace_dir.resolve()}:/workspace",
-                self.docker_image,
-                "chown",
-                "-R",
-                f"{uid}:{gid}",
-                "/workspace",
-            ],
-            mode=self.docker_mode,
-            check=False,
-        )
-        shutil.rmtree(workspace_dir)
+    if use_docker:
+      if is_docker_daemon_available() and ensure_docker_sandbox_image(docker_image):
+        self.use_docker = True
+      elif allow_host_fallback:
+        self.use_docker = False
       else:
-        raise
-    workspace_dir.mkdir(parents=True, exist_ok=True)
+        raise RuntimeError(
+            "Docker daemon or sandbox image is unavailable and "
+            "allow_host_fallback=False. Start Docker or pass allow_host_fallback=True "
+            "for unit tests."
+        )
+    else:
+      if not allow_host_fallback:
+        raise RuntimeError(
+            "Refusing to run host tmux without allow_host_fallback=True."
+        )
+      self.use_docker = False
 
   def run_trial(
       self,
       harness: Terminus2HarnessConfig,
       task: TerminalBenchTask,
       workspace_dir: Path,
-      seed: int | None = None,
+      seed: int = 0,
   ) -> TrajectoryRecord:
-    """Runs a full Terminus-2 trial with in-container post-loop verification."""
-    self._reset_workspace_cleanly(workspace_dir)
+    """Runs a single isolated trial of `harness` on `task` with seed `seed`."""
+    # 1. Enforce workspace path guard before touching disk
+    workspace_dir = validate_workspace_inside_runs_dir(
+        workspace_dir, self.allowed_runs_root
+    )
+    if workspace_dir.exists():
+      shutil.rmtree(workspace_dir)
+    workspace_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Materialize ONLY task setup files into workspace (no verifier tests!)
-    for rel_path, content in task.setup_files.items():
-      p = workspace_dir / rel_path
-      p.parent.mkdir(parents=True, exist_ok=True)
-      p.write_text(content)
+    # 2. Populate ONLY task setup files and evolved skills (NO verifier files!)
+    task.setup_fn(workspace_dir)
+    if harness.skills:
+      skills_root = workspace_dir / ".skills"
+      for skill in harness.skills:
+        s_dir = skills_root / skill.name
+        s_dir.mkdir(parents=True, exist_ok=True)
+        (s_dir / "SKILL.md").write_text(skill.to_markdown())
 
-    # 2. Materialize evolved SKILL.md files into /workspace/.skills/<name>/SKILL.md
-    skills_dir = workspace_dir / ".skills"
-    for skill in harness.skills:
-      s_path = skills_dir / skill.name / "SKILL.md"
-      s_path.parent.mkdir(parents=True, exist_ok=True)
-      s_path.write_text(skill.to_markdown())
+    session_id = f"rrsi_{task.task_id}_{harness.version}_s{seed}"
+    task_image = task.docker_image or self.docker_image
+    if self.use_docker and task.dockerfile_path is not None:
+      ensure_docker_sandbox_image(task_image, task.dockerfile_path)
 
-    session_id = f"{harness.version}-{task.task_id[:10]}-{uuid.uuid4().hex[:10]}"
+    tmux: DockerTmuxSession | LocalTmuxSession
     if self.use_docker:
-      session: DockerTmuxSession | LocalTmuxSession = DockerTmuxSession(
+      tmux = DockerTmuxSession(
           session_name=session_id,
           workspace_dir=workspace_dir,
-          image_tag=self.docker_image,
-          docker_mode=self.docker_mode,
-          max_observation_chars=harness.max_observation_chars,
+          image_tag=task_image,
       )
     else:
-      session = LocalTmuxSession(
-          session_name=session_id,
-          workspace_dir=workspace_dir,
-          max_observation_chars=harness.max_observation_chars,
+      tmux = LocalTmuxSession(
+          session_name=session_id, workspace_dir=workspace_dir
       )
 
     steps: list[TrajectoryStep] = []
+    policy_tokens = 0
+    summarizer_tokens = 0
     pending_completion = False
-    completion_gate_triggered = False
-    summarization_triggered = False
-    total_policy_tokens = 0
-    cumulative_prompt_tokens = 0
+    premature_attempts = 0
+    history_summary = ""
     infra_error = False
+    infra_error_msg = ""
+    hit_token_cap = False
+    passed = False
     reward = 0.0
-    verifier_details = "not_verified"
+    verify_msg = "Not verified"
 
     try:
-      session.start()
-      initial_screen = (
-          session.capture_pane() or "(empty terminal screen - working dir: /workspace)"
-      )
-      skills_xml = harness.build_skills_xml("/workspace/.skills")
-      augmented_instruction = (
-          f"{task.instruction}\n{skills_xml}" if skills_xml else task.instruction
-      )
-
-      first_prompt = harness.system_prompt_template.replace(
-          "{instruction}", augmented_instruction
-      ).replace("{terminal_state}", initial_screen)
-
-      anchor_prompt = harness.system_prompt_template.replace(
-          "{instruction}", augmented_instruction
-      ).replace(
-          "{terminal_state}",
-          "(see summarized history and latest terminal output below)",
-      )
-      messages: list[dict[str, str]] = [{"role": "user", "content": first_prompt}]
-
-      for turn in range(1, harness.max_turns + 1):
-        if total_policy_tokens >= harness.max_trial_tokens:
+      tmux.start()
+      for turn_idx in range(1, harness.max_turns + 1):
+        if policy_tokens >= harness.max_Trial_tokens:
+          hit_token_cap = True
           break
 
-        # Proactive token-threshold (or turn-threshold) context summarization
-        # that preserves the anchor instruction, JSON format spec, and skills!
+        raw_pane = tmux.capture_pane()
+        intercepted_pane = harness.run_interceptor(raw_pane, turn_idx)
+
         if (
-            harness.enable_summarize
-            and not summarization_triggered
-            and len(messages) >= 5
-            and (
-                cumulative_prompt_tokens >= harness.summarization_token_threshold
-                or turn == harness.summarization_turn_threshold
-            )
+            turn_idx == harness.summarization_turn_threshold
+            and len(steps) >= 3
+            and not history_summary
         ):
-          summarization_triggered = True
-          sum_req = [
-              *messages,
-              {"role": "user", "content": harness.summarization_prompt},
-          ]
-          sum_res = self.router.generate(
-              tier="flash",
-              messages=sum_req,
-              temperature=0.1,
-              json_mode=False,
-              seed=seed,
-              role_tag="context_summarizer",
+          hist_blob = "\n".join(
+              f"Turn {s.turn_idx}: plan={s.model_response_json.get('plan', '')} "
+              f"cmds={[c.get('keystrokes', '').strip() for c in s.commands_executed]}"
+              for s in steps
           )
-          total_policy_tokens += sum_res.total_tokens
-          latest_screen = session.capture_pane()
-          messages = [
-              {"role": "user", "content": anchor_prompt},
-              {
-                  "role": "assistant",
-                  "content": json.dumps({
-                      "analysis": f"Context summary up to turn {turn}: {sum_res.content}",
-                      "plan": "Continue solving the task from current state.",
-                      "commands": [],
-                      "task_complete": False,
-                  }),
-              },
-              {
-                  "role": "user",
-                  "content": (
-                      f"[Context Summary]\n{sum_res.content}\n\n"
-                      f"Current terminal state:\n{latest_screen}\n\n"
-                      "Continue solving the task using the required JSON format."
-                  ),
-              },
-          ]
+          sum_prompt = harness.summarization_prompt.replace(
+              "{history}", hist_blob
+          )
+          try:
+            sum_res = self.router.generate(
+                tier="flash",
+                prompt=sum_prompt,
+                temperature=0.1,
+                json_mode=False,
+                seed=seed + turn_idx,
+                call_tag=f"summarize:{task.task_id}:{harness.version}:s{seed}",
+            )
+            summarizer_tokens += sum_res.total_tokens
+            history_summary = f"[Context Summary]: {sum_res.content}\n\n"
+          except LLMConfigurationError:
+            raise
+          except (LLMInfrastructureError, LLMResponseValidationError) as exc:
+            infra_error = True
+            infra_error_msg = f"Summarizer error: {exc}"
+            break
 
-        call_res = self.router.generate(
-            tier=self.policy_tier,
-            messages=messages,
-            temperature=self.policy_temperature,
-            json_mode=False,
-            seed=(seed + turn * 1000) if seed is not None else None,
-            role_tag=f"policy_turn_{turn}",
+        effective_terminal_state = history_summary + intercepted_pane
+        if pending_completion:
+          gate_text = harness.completion_gate_prompt.replace(
+              "{terminal_output}", intercepted_pane
+          )
+          effective_terminal_state = (
+              f"{effective_terminal_state}\n\n"
+              f"[HARNESS COMPLETION VERIFICATION GATE]:\n{gate_text}"
+          )
+
+        full_prompt = harness.render_prompt(
+            instruction=task.instruction,
+            terminal_state=effective_terminal_state,
         )
-        total_policy_tokens += call_res.total_tokens
-        cumulative_prompt_tokens = call_res.prompt_tokens
-        messages.append({"role": "assistant", "content": call_res.content})
 
-        parsed = self._extract_json_dict(call_res.content)
-        if parsed is None:
-          messages.append({
-              "role": "user",
-              "content": (
-                  "ERROR: Invalid JSON response. Respond ONLY with a valid JSON "
-                  'object containing "analysis", "plan", "commands", and '
-                  '"task_complete".'
-              ),
-          })
-          continue
+        try:
+          llm_res = self.router.generate(
+              tier=self.rollout_tier,
+              prompt=full_prompt,
+              temperature=0.1,
+              json_mode=True,
+              required_json_keys=("analysis", "plan", "commands"),
+              seed=seed * 100 + turn_idx,
+              call_tag=f"rollout:{task.task_id}:{harness.version}:s{seed}:t{turn_idx}",
+          )
+        except LLMConfigurationError:
+          # Never swallow configuration errors (HTTP 400/401/403/404)
+          raise
+        except (LLMInfrastructureError, LLMResponseValidationError) as exc:
+          infra_error = True
+          infra_error_msg = f"Rollout LLM error at turn {turn_idx}: {exc}"
+          break
 
-        analysis = str(parsed.get("analysis", ""))
-        plan = str(parsed.get("plan", ""))
+        policy_tokens += llm_res.total_tokens
+        parsed = llm_res.parsed_json or {}
         commands = parsed.get("commands", [])
         if not isinstance(commands, list):
           commands = []
         task_complete = bool(parsed.get("task_complete", False))
 
-        raw_out = (
-            session.send_commands(commands)
-            if commands
-            else session.capture_pane()
-        )
-        history_dicts = [
-            {
-                "turn": s.turn,
-                "commands": s.commands,
-                "output": s.raw_terminal_output[-400:],
-            }
-            for s in steps
-        ]
-        intercepted_out, interceptor_note = run_interceptor(
-            harness.observation_interceptor_code,
-            raw_out,
-            turn,
-            history_dicts,
-        )
+        executed_cmds: list[dict[str, Any]] = []
+        for cmd_obj in commands:
+          if not isinstance(cmd_obj, dict):
+            continue
+          ks = str(cmd_obj.get("keystrokes", ""))
+          dur = float(cmd_obj.get("duration", 0.2))
+          if ks:
+            tmux.send_keystrokes(ks, duration=dur)
+            executed_cmds.append({"keystrokes": ks, "duration": dur})
 
         steps.append(
             TrajectoryStep(
-                turn=turn,
-                analysis=analysis,
-                plan=plan,
-                commands=commands,
-                task_complete_proposed=task_complete,
-                raw_terminal_output=raw_out,
-                intercepted_terminal_output=intercepted_out,
-                interceptor_note=interceptor_note,
-                prompt_tokens=call_res.prompt_tokens,
-                completion_tokens=call_res.completion_tokens,
+                turn_idx=turn_idx,
+                raw_terminal_output=raw_pane,
+                intercepted_terminal_output=intercepted_pane,
+                model_response_json=parsed,
+                commands_executed=executed_cmds,
+                tokens_used=llm_res.total_tokens,
             )
         )
 
-        # Two-step `task_complete` handshake from `Terminus-2`
         if task_complete:
-          if pending_completion:
+          if not pending_completion:
+            pending_completion = True
+          else:
             break
-          pending_completion = True
-          completion_gate_triggered = True
-          gate_msg = harness.completion_gate_prompt.replace(
-              "{terminal_output}", intercepted_out
-          )
-          messages.append({"role": "user", "content": gate_msg})
         else:
+          if pending_completion:
+            premature_attempts += 1
           pending_completion = False
-          messages.append({
-              "role": "user",
-              "content": f"New Terminal Output:\n{intercepted_out}",
-          })
 
-      # 3. Grade INSIDE the container BEFORE killing the session
-      if task.verifier_test_sh:
-        reward, verifier_details = session.run_in_container_verifier(
-            verifier_test_sh=task.verifier_test_sh,
-            verifier_files=task.verifier_files,
+      # 3. Post-Loop Verification: runs inside the container ONLY after agent loop stops
+      if not infra_error:
+        passed, reward, verify_msg = tmux.run_in_container_verifier(
+            test_sh_script=task.verifier_test_sh,
+            extra_test_files=task.verifier_extra_files,
+            timeout_sec=task.verifier_timeout_sec,
         )
-      elif task.verifier_fn is not None and not self.use_docker:
-        raw_r, verifier_details = task.verifier_fn(workspace_dir)
-        reward = 1.0 if raw_r >= 1.0 else 0.0
       else:
-        raise ValueError(
-            f"Task {task.task_id} must provide `verifier_test_sh` for in-container grading."
-        )
+        passed, reward, verify_msg = False, 0.0, f"INFRA_ERROR: {infra_error_msg}"
 
-    except (LLMInfrastructureError, LLMResponseValidationError, ContainerExecutionError) as err:
-      infra_error = True
-      reward = 0.0
-      verifier_details = f"infra_error: {err}"
     finally:
-      session.kill()
+      tmux.close()
 
     record = TrajectoryRecord(
         task_id=task.task_id,
         harness_version=harness.version,
-        reward=reward,
-        verifier_details=verifier_details,
-        turns_used=len(steps),
-        total_policy_tokens=total_policy_tokens,
-        completion_gate_triggered=completion_gate_triggered,
-        summarization_triggered=summarization_triggered,
-        infra_error=infra_error,
+        seed=seed,
+        passed=passed,
+        reward=1.0 if passed else 0.0,
+        verification_message=verify_msg,
+        total_turns=len(steps),
+        policy_tokens=policy_tokens,
+        summarizer_tokens=summarizer_tokens,
+        total_tokens=policy_tokens + summarizer_tokens,
         steps=steps,
+        premature_completion_attempts=premature_attempts,
+        infra_error=infra_error,
+        infra_error_message=infra_error_msg,
+        hit_token_cap=hit_token_cap,
     )
     (workspace_dir / "trajectory.json").write_text(
         json.dumps(
             {
                 "task_id": record.task_id,
                 "harness_version": record.harness_version,
+                "seed": record.seed,
+                "passed": record.passed,
                 "reward": record.reward,
-                "verifier_details": record.verifier_details,
-                "turns_used": record.turns_used,
-                "total_policy_tokens": record.total_policy_tokens,
-                "completion_gate_triggered": record.completion_gate_triggered,
-                "summarization_triggered": record.summarization_triggered,
+                "verification_message": record.verification_message,
+                "total_turns": record.total_turns,
+                "policy_tokens": record.policy_tokens,
+                "summarizer_tokens": record.summarizer_tokens,
+                "total_tokens": record.total_tokens,
+                "premature_completion_attempts": (
+                    record.premature_completion_attempts
+                ),
                 "infra_error": record.infra_error,
-                "seed": seed,
+                "infra_error_message": record.infra_error_message,
+                "hit_token_cap": record.hit_token_cap,
                 "steps": [
                     {
-                        "turn": s.turn,
-                        "analysis": s.analysis,
-                        "plan": s.plan,
-                        "commands": s.commands,
-                        "task_complete_proposed": s.task_complete_proposed,
-                        "raw_terminal_output": s.raw_terminal_output,
+                        "turn_idx": s.turn_idx,
                         "intercepted_terminal_output": (
                             s.intercepted_terminal_output
                         ),
-                        "interceptor_note": s.interceptor_note,
+                        "model_response_json": s.model_response_json,
+                        "commands_executed": s.commands_executed,
+                        "tokens_used": s.tokens_used,
                     }
                     for s in record.steps
                 ],

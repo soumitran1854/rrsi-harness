@@ -1,0 +1,1 @@
+Read `/workspace/invoices.csv`. Filter only rows where `status` is `PAID`, sum `amount_cents` grouped by `region`, and write the result to `/workspace/reconciled.json` mapping each region to its integer total in cents.
