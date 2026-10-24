@@ -1,32 +1,49 @@
 """Dockerized & Local Terminus-2 Agent Harness with Evolvable RRSI Components.
 
-Production-Hardened Implementation (v0.3.0):
-1. Unescaped JSON examples in `BASELINE_TERMINUS2_PROMPT_TEMPLATE` (no `{{`/`}}`).
+Production-Hardened Implementation (v0.4.0):
+1. Exact 54-line `Terminus-2` prompt template (`terminus-json-plain.txt`) with
+   unescaped JSON examples and `{skills_section}`, `{instruction}`, and
+   `{terminal_state}` placeholders, plus `Terminus-2`'s exact completion
+   confirmation message (`{terminal_output}`).
 2. Strict template placeholder validator (`validate_prompt_placeholders`) ensuring
-   `{instruction}` and `{terminal_state}` are preserved in `system_prompt_template`
+   `{instruction}`, `{terminal_state}`, and `{skills_section}` are preserved in
+   `system_prompt_template`, `{terminal_output}` in `completion_gate_prompt`,
    and `{history}` in `summarization_prompt`.
 3. Workspace path guard (`validate_workspace_inside_runs_dir`) refusing any trial
    workspace that is not strictly inside a `runs/` directory.
-4. Isolated Container Lifecycle (TB2-Compatible):
-   - Runs as `root` inside the container so real Terminal-Bench 2 tasks and
-     `test.sh` scripts (`apt-get`, `pip install`, service control) work natively.
+4. Isolated Container Lifecycle (Harbor / Terminal-Bench 2 Compatible):
+   - Runs as `root` inside the container so real Terminal-Bench 2 / Harbor tasks
+     and `test.sh` scripts (`apt-get`, `pip install`, service control) work natively.
+   - Respects per-task working directories (`task.workdir`, e.g. `/app` in
+     standard Harbor tasks, `/custom-workdir`, or `/workspace`).
    - Uses `docker cp` instead of `-v` host bind mounts so **zero root-owned files
      can ever be created on the host filesystem**.
-   - Supports per-task Dockerfiles (`task.dockerfile_path`) and images.
-5. Real Command Waiting up to 60 Seconds:
-   - Waits up to `min(duration, 60.0)` seconds by polling the `tmux` pane's active
-     foreground process (`#{pane_current_command}`), returning early once a
-     command returns to the shell prompt while allowing slow builds/tests to run
-     up to the full 60s.
+   - Supports per-task Dockerfiles (`task.dockerfile_path`) and task-provided
+     plus harness-evolved skills (`task.skills_dir`).
+5. Special `tmux` Key Handling & Command Waiting up to 60 Seconds:
+   - Translates special `tmux` key sequences (`C-c`, `C-d`, `C-z`, `Enter`, etc.)
+     into non-literal `tmux send-keys` calls (without `-l`), while sending normal
+     shell lines literally (`tmux send-keys -l -- <line>`) followed by `Enter`.
+   - Waits `min(max(duration, 0.05), 60.0)` seconds per command.
 6. Hardened Post-Loop In-Container Verifier:
-   - Kills the agent's `tmux` session and any background processes (`pkill -9`)
-     **before** copying `/tests` into the container.
+   - Kills the agent's `tmux` server and all lingering background processes
+     (`nohup`, `setsid`, background daemons) by iterating `/proc/[0-9]*` inside
+     the container and sending `kill -9` to every PID except PID 1 and the
+     cleanup shell `$$` **before** copying `/tests` into the container.
    - Wipes `/logs/verifier` and `/tests` before staging `test.sh` so the agent
      cannot pre-create `/logs/verifier/reward.txt`.
-   - Runs `bash /tests/test.sh` unmodified (no `.replace("/tests", ...)`) with
-     configurable `verifier_timeout_sec` (default 900s / 15m for TB2 tasks) and
-     catches `subprocess.TimeoutExpired` cleanly as reward `0.0`.
-7. Sandboxed Observation Interceptor:
+   - Runs `bash /tests/test.sh` inside `task.workdir` with configurable
+     `verifier_timeout_sec` (default 900s / 15m) and catches
+     `subprocess.TimeoutExpired` cleanly as reward `0.0`.
+7. Accurate Error Attribution:
+   - External infrastructure errors (`LLMInfrastructureError` after retries:
+     HTTP 429/5xx/network failure) set `infra_error=True` and are excluded from
+     both arms in the acceptance gate.
+   - Harness- or model-induced response validation failures
+     (`LLMResponseValidationError`: `MAX_TOKENS` truncation or invalid JSON
+     caused by an edited prompt) set `infra_error=False` and are scored as a
+     task failure (`passed=False, reward=0.0`).
+8. Sandboxed Observation Interceptor:
    - Validates `observation_interceptor_code` via Python `ast` and executes it
      inside a separate isolated `python3 -I` child process with a `2.0s` timeout.
 """
@@ -76,6 +93,10 @@ RRSI_STRUCTURAL_COMPONENTS: tuple[str, ...] = (
     "subagent",
 )
 
+# Strict 1-to-1 mapping from the 5 physical Terminus-2 loci to RRSI components.
+# Computed exclusively from actually_changed_loci so a candidate can never
+# self-report aliases (e.g., claiming "memory" when editing `skills`) to game
+# structural novelty nu_t(H').
 LOCUS_TO_RRSI_COMPONENT: dict[str, str] = {
     "system_prompt_template": "prompt",
     "completion_gate_prompt": "control_flow",
@@ -96,6 +117,9 @@ RRSI_COMPONENT_TO_LOCUS: dict[str, str] = {
     "subagent": "summarization_prompt",
 }
 
+# Exact Terminus-2 JSON prompt template from Harbor (`terminus-json-plain.txt`)
+# with `{{` / `}}` unescaped to single braces and `{skills_section}` placed
+# before `Task Description:`.
 BASELINE_TERMINUS2_PROMPT_TEMPLATE = """You are an AI assistant tasked with solving command-line tasks in a Linux environment. You will be given a task description and the output from previously executed commands. Your goal is to solve the task by providing batches of shell commands.
 
 Format your response as JSON with the following structure:
@@ -107,9 +131,13 @@ Format your response as JSON with the following structure:
     {
       "keystrokes": "ls -la\\n",
       "duration": 0.1
+    },
+    {
+      "keystrokes": "cd project\\n",
+      "duration": 0.1
     }
   ],
-  "task_complete": false
+  "task_complete": true
 }
 
 Required fields:
@@ -120,9 +148,26 @@ Required fields:
 Optional fields:
 - "task_complete": Boolean indicating if the task is complete (defaults to false if not present)
 
+Command object structure:
+- "keystrokes": String containing the exact keystrokes to send to the terminal
+- "duration": Number of seconds to wait for the command to complete before the next command will be executed (defaults to 1.0 if not present)
+
 IMPORTANT: The text inside "keystrokes" will be used completely verbatim as keystrokes. Write commands exactly as you want them executed in bash.
-The "duration" attribute specifies the number of seconds to wait for the command to finish (up to 60.0s) before the next command will be executed.
-When the task is complete, set "task_complete" to true.
+- Most commands should end with a newline character (\\n) to cause them to execute
+- For special key sequences, use tmux-style key names:
+  - C-c for Ctrl+C (interrupt)
+  - C-d for Ctrl+D (EOF)
+
+The "duration" attribute specifies the number of seconds to wait for the command to finish before the next command will be executed.
+- On immediate tasks (e.g., cd, ls, echo, cat) set a duration of 0.1 seconds.
+- On commands that might take a while (e.g. gcc, find, rustc, python, wget) set an appropriate duration, Nearest 1s, 5s, 10s, etc. NeverWaitMoreThan 60s, prefer to poll instead.
+- Do not wait for a command to finish if it is a background process (e.g. sleep 10 &, python3 -m http.server &).
+
+Important notes:
+- Each command's keystrokes are sent exactly as specified, including any newlines
+- Only set "task_complete": true when you have completely finished the task
+- Do not include markdown formatting (like ```json) around your JSON response unless necessary
+- Be precise with keystrokes - remember you're controlling a real terminal
 {skills_section}
 Task Description:
 {instruction}
@@ -131,11 +176,13 @@ Current terminal state:
 {terminal_state}
 """
 
+# Exact completion confirmation prompt from Harbor's `Terminus2._get_completion_confirmation_message`
 BASELINE_COMPLETION_GATE_PROMPT = (
-    "Current terminal screen:\n{terminal_output}\n\n"
-    "Are you sure you want to mark the task as complete? This will trigger your "
-    "solution to be graded and you won't be able to make any further "
-    'changes. If so, include `"task_complete": true` in your JSON response again.'
+    "Current terminal state:\n{terminal_output}\n\n"
+    "Are you sure you want to mark the task as complete? This will trigger "
+    "your solution to be graded and you won't be able to make any further "
+    'corrections. If so, include "task_complete": true in your JSON '
+    "response again."
 )
 
 BASELINE_SUMMARIZATION_PROMPT = (
@@ -155,7 +202,7 @@ BASE_SANDBOX_DOCKERFILE = """FROM ubuntu:24.04
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \\
     bash coreutils findutils grep sed gawk tmux python3 python3-pip python3-venv \\
-    sqlite3 jq curl git ca-certificates procps psmisc \\
+    python3-pytest sqlite3 jq curl git ca-certificates procps psmisc \\
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /workspace
 """
@@ -190,12 +237,52 @@ FORBIDDEN_AST_MODULES = frozenset({
     "threading",
     "signal",
     "pickle",
-    " inspect",
+    "inspect",
     "importlib",
     "builtins",
 })
 
-SHELL_PROCESS_NAMES = frozenset({"bash", "sh", "dash", "zsh"})
+TMUX_SPECIAL_KEYS: frozenset[str] = frozenset({
+    "C-c",
+    "C-d",
+    "C-z",
+    "C-l",
+    "C-u",
+    "C-a",
+    "C-e",
+    "C-k",
+    "C-w",
+    "C-r",
+    "Enter",
+    "C-m",
+    "KPEnter",
+    "C-j",
+    "^M",
+    "^J",
+    "Escape",
+    "BTab",
+    "Tab",
+    "BSpace",
+    "DC",
+    "IC",
+    "Up",
+    "Down",
+    "Left",
+    "Right",
+    "Home",
+    "End",
+    "PPage",
+    "NPage",
+})
+
+
+def is_tmux_special_key(token: str) -> bool:
+  """Returns True if `token` is a non-literal tmux key sequence (e.g. `C-c`, `C-d`, `Enter`)."""
+  if token in TMUX_SPECIAL_KEYS:
+    return True
+  if len(token) == 3 and token[:2] in ("C-", "M-") and token[2].isalnum():
+    return True
+  return False
 
 
 def validate_workspace_inside_runs_dir(
@@ -226,15 +313,22 @@ def validate_workspace_inside_runs_dir(
 
 
 def validate_prompt_placeholders(
-    system_prompt_template: str, summarization_prompt: str
+    system_prompt_template: str,
+    completion_gate_prompt: str,
+    summarization_prompt: str,
 ) -> tuple[bool, str]:
-  """Verifies that required placeholders are present in prompt templates."""
-  for req in ("{instruction}", "{terminal_state}"):
+  """Verifies that required placeholders are present across all 3 prompt templates."""
+  for req in ("{instruction}", "{terminal_state}", "{skills_section}"):
     if req not in system_prompt_template:
       return (
           False,
           f"system_prompt_template is missing required placeholder {req!r}",
       )
+  if "{terminal_output}" not in completion_gate_prompt:
+    return (
+        False,
+        "completion_gate_prompt is missing required placeholder '{terminal_output}'",
+    )
   if "{history}" not in summarization_prompt:
     return (
         False,
@@ -367,9 +461,9 @@ class Terminus2HarnessConfig:
   summarization_prompt: str = BASELINE_SUMMARIZATION_PROMPT
   observation_interceptor_code: str = BASELINE_INTERCEPTOR_CODE
   skills: list[SkillDocument] = field(default_factory=list)
-  max_turns: int = 12
+  max_turns: int = 30
   max_Trial_tokens: int = 64000
-  summarization_turn_threshold: int = 8
+  summarization_turn_threshold: int = 20
   mutation_summary: str = "Baseline unedited Terminus-2 harness (H0)"
   edited_loci: list[str] = field(default_factory=list)
   edited_components: list[str] = field(default_factory=list)
@@ -384,7 +478,9 @@ class Terminus2HarnessConfig:
 
   def validate_integrity(self) -> tuple[bool, str]:
     ok_prompt, msg_prompt = validate_prompt_placeholders(
-        self.system_prompt_template, self.summarization_prompt
+        self.system_prompt_template,
+        self.completion_gate_prompt,
+        self.summarization_prompt,
     )
     if not ok_prompt:
       return False, msg_prompt
@@ -427,26 +523,40 @@ class Terminus2HarnessConfig:
     except (subprocess.TimeoutExpired, Exception):
       return terminal_output
 
-  def render_skills_section(self, skills_base_dir: str = "/workspace/.skills") -> str:
-    if not self.skills:
+  def render_skills_section(
+      self,
+      skills_base_dir: str = "/workspace/.skills",
+      extra_skills: list[SkillDocument] | None = None,
+  ) -> str:
+    all_skills = list(extra_skills or []) + list(self.skills)
+    if not all_skills:
       return ""
+    base = skills_base_dir.rstrip("/")
     lines = [
         "\nYou have access to the following skills in the environment:",
         "<available_skills>",
     ]
-    for skill in self.skills:
+    for skill in all_skills:
       lines.append(
           f"  <skill>\n"
           f"    <name>{skill.name}</name>\n"
           f"    <description>{skill.description}</description>\n"
-          f"    <location>{skills_base_dir}/{skill.name}/SKILL.md</location>\n"
+          f"    <location>{base}/{skill.name}/SKILL.md</location>\n"
           f"  </skill>"
       )
     lines.append("</available_skills>\n")
     return "\n".join(lines)
 
-  def render_prompt(self, instruction: str, terminal_state: str) -> str:
-    skills_section = self.render_skills_section()
+  def render_prompt(
+      self,
+      instruction: str,
+      terminal_state: str,
+      skills_base_dir: str = "/workspace/.skills",
+      extra_skills: list[SkillDocument] | None = None,
+  ) -> str:
+    skills_section = self.render_skills_section(
+        skills_base_dir=skills_base_dir, extra_skills=extra_skills
+    )
     rendered = self.system_prompt_template
     rendered = rendered.replace("{skills_section}", skills_section)
     rendered = rendered.replace("{instruction}", instruction)
@@ -513,10 +623,10 @@ class Terminus2HarnessConfig:
             "observation_interceptor_code", BASELINE_INTERCEPTOR_CODE
         ),
         skills=skills,
-        max_turns=int(data.get("max_turns", 12)),
+        max_turns=int(data.get("max_turns", 30)),
         max_Trial_tokens=int(data.get("max_trial_tokens", 64000)),
         summarization_turn_threshold=int(
-            data.get("summarization_turn_threshold", 8)
+            data.get("summarization_turn_threshold", 20)
         ),
         mutation_summary=data.get(
             "mutation_summary", "Loaded from checkpoint"
@@ -627,16 +737,18 @@ def ensure_docker_sandbox_image(
 class DockerTmuxSession:
   """Executes commands inside an isolated Ubuntu Docker container's `tmux` session.
 
-  Security & TB2 Compatibility Guarantees:
-  - Runs as `root` inside the container (default for Terminal-Bench 2 tasks so
-    `apt-get`, `pip install`, and system commands work identically to Harbor).
+  Security & Harbor/TB2 Compatibility Guarantees:
+  - Runs as `root` inside the container (default for Terminal-Bench 2 / Harbor
+    tasks so `apt-get`, `pip install`, and service scripts work identically).
+  - Respects per-task `workdir` (e.g., `/app`, `/custom-workdir`, or `/workspace`).
   - Does **NOT** bind-mount any host directory (`-v` is never used). Instead,
-    workspace seed files are copied into `/workspace` via `docker cp` at setup,
+    workspace seed files are copied into `workdir` via `docker cp` at setup,
     so zero root-owned files can ever be created on the host filesystem.
-  - Waits up to `min(duration, 60.0)` seconds by polling the `tmux` foreground
-    process (`#{pane_current_command}`).
-  - Kills all agent processes (`tmux kill-server` and `pkill -9`) and wipes
-    `/logs/verifier` **before** copying `/tests` into the container.
+  - Supports special `tmux` key sequences (`C-c`, `C-d`, `Enter`, etc.) via
+    non-literal `tmux send-keys` (without `-l`) and sleeps `min(duration, 60.0)`
+    seconds per command.
+  - Kills `tmux` and all background processes (`/proc/[0-9]*` except PID 1 and
+    `$$`) and wipes `/logs/verifier` **before** copying `/tests` into the container.
   """
 
   def __init__(
@@ -645,12 +757,18 @@ class DockerTmuxSession:
       workspace_dir: Path,
       image_tag: str = DEFAULT_DOCKER_IMAGE,
       container_user: str = "root",
+      workdir: str = "/workspace",
+      skills_dir: str | None = None,
+      skills_host_dir: Path | None = None,
   ):
     self.session_name = re.sub(r"[^a-zA-Z0-9_.-]", "_", session_name)
     self.container_name = f"rrsi_sbx_{self.session_name}_{uuid.uuid4().hex[:8]}"
     self.workspace_dir = workspace_dir.resolve()
     self.image_tag = image_tag
     self.container_user = container_user
+    self.workdir = workdir or "/workspace"
+    self.skills_dir = skills_dir
+    self.skills_host_dir = skills_host_dir
     self._started = False
 
   def start(self) -> None:
@@ -673,7 +791,7 @@ class DockerTmuxSession:
         "--cpus",
         "2",
         "-w",
-        "/workspace",
+        self.workdir,
         self.image_tag,
         "sleep",
         "infinity",
@@ -681,20 +799,48 @@ class DockerTmuxSession:
     _run_docker_cmd(run_args, timeout=30.0, check=True)
     self._started = True
 
-    # Ensure /workspace exists inside the container and copy seed files in via docker cp
+    # Ensure workdir exists inside the container and tmux is installed (for raw ubuntu:24.04 task images)
     _run_docker_cmd(
-        ["exec", self.container_name, "mkdir", "-p", "/workspace"],
-        timeout=10.0,
+        [
+            "exec",
+            self.container_name,
+            "bash",
+            "-c",
+            (
+                f"mkdir -p {shlex.quote(self.workdir)}; "
+                "if ! command -v tmux >/dev/null 2>&1; then "
+                "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends tmux; "
+                "fi"
+            ),
+        ],
+        timeout=120.0,
         check=True,
     )
     if any(self.workspace_dir.iterdir()):
       _run_docker_cmd(
-          ["cp", f"{self.workspace_dir}/.", f"{self.container_name}:/workspace/"],
+          ["cp", f"{self.workspace_dir}/.", f"{self.container_name}:{self.workdir}/"],
           timeout=30.0,
           check=True,
       )
 
-    # Start tmux inside the running container
+    if (
+        self.skills_dir
+        and self.skills_host_dir is not None
+        and self.skills_host_dir.exists()
+        and any(self.skills_host_dir.iterdir())
+    ):
+      _run_docker_cmd(
+          ["exec", self.container_name, "mkdir", "-p", self.skills_dir],
+          timeout=10.0,
+          check=True,
+      )
+      _run_docker_cmd(
+          ["cp", f"{self.skills_host_dir}/.", f"{self.container_name}:{self.skills_dir}/"],
+          timeout=30.0,
+          check=True,
+      )
+
+    # Start tmux inside the running container at self.workdir
     _run_docker_cmd(
         [
             "exec",
@@ -709,67 +855,85 @@ class DockerTmuxSession:
             "-y",
             "45",
             "-c",
-            "/workspace",
+            self.workdir,
         ],
         timeout=15.0,
         check=True,
     )
     time.sleep(0.1)
 
-  def _get_pane_current_command(self) -> str:
-    proc = _run_docker_cmd(
-        [
-            "exec",
-            self.container_name,
-            "tmux",
-            "list-panes",
-            "-t",
-            self.session_name,
-            "-F",
-            "#{pane_current_command}",
-        ],
-        timeout=10.0,
-        check=False,
-    )
-    return (proc.stdout or "").strip().splitlines()[0] if proc.stdout else ""
-
   def send_keystrokes(self, keystrokes: str, duration: float = 0.2) -> None:
     if not self._started:
       raise RuntimeError("DockerTmuxSession has not been started.")
-    has_trailing_newline = keystrokes.endswith("\n") or keystrokes.endswith("\r")
-    lines = keystrokes.split("\n")
-    for i, line in enumerate(lines):
-      if line:
-        _run_docker_cmd(
-            [
-                "exec",
-                self.container_name,
-                "tmux",
-                "send-keys",
-                "-t",
-                self.session_name,
-                "-l",
-                line,
-            ],
-            timeout=15.0,
-            check=True,
-        )
-      if i < len(lines) - 1:
-        _run_docker_cmd(
-            [
-                "exec",
-                self.container_name,
-                "tmux",
-                "send-keys",
-                "-t",
-                self.session_name,
-                "Enter",
-            ],
-            timeout=15.0,
-            check=True,
-        )
 
-    # Wait up to 60.0 seconds as promised in the prompt
+    stripped = keystrokes.strip()
+    # If the entire keystroke string is a special tmux key (e.g. "C-c", "C-d", "C-c\n"),
+    # send it directly as a tmux key name without `-l` and without a trailing Enter.
+    if is_tmux_special_key(stripped):
+      _run_docker_cmd(
+          [
+              "exec",
+              self.container_name,
+              "tmux",
+              "send-keys",
+              "-t",
+              self.session_name,
+              "--",
+              stripped,
+          ],
+          timeout=15.0,
+          check=True,
+      )
+    else:
+      lines = keystrokes.split("\n")
+      for i, line in enumerate(lines):
+        if line:
+          if is_tmux_special_key(line.strip()):
+            _run_docker_cmd(
+                [
+                    "exec",
+                    self.container_name,
+                    "tmux",
+                    "send-keys",
+                    "-t",
+                    self.session_name,
+                    "--",
+                    line.strip(),
+                ],
+                timeout=15.0,
+                check=True,
+            )
+          else:
+            _run_docker_cmd(
+                [
+                    "exec",
+                    self.container_name,
+                    "tmux",
+                    "send-keys",
+                    "-t",
+                    self.session_name,
+                    "-l",
+                    "--",
+                    line,
+                ],
+                timeout=15.0,
+                check=True,
+            )
+        if i < len(lines) - 1:
+          _run_docker_cmd(
+              [
+                  "exec",
+                  self.container_name,
+                  "tmux",
+                  "send-keys",
+                  "-t",
+                  self.session_name,
+                  "Enter",
+              ],
+              timeout=15.0,
+              check=True,
+          )
+
     wait_sec = min(max(float(duration), 0.05), 60.0)
     time.sleep(wait_sec)
 
@@ -802,14 +966,15 @@ class DockerTmuxSession:
       extra_test_files: dict[str, str] | None = None,
       timeout_sec: float = 900.0,
   ) -> tuple[bool, float, str]:
-    """Copies `/tests` into the container AFTER killing agent processes and grades."""
+    """Copies `/tests` into the container AFTER killing all agent processes and grades."""
     if not self._started:
       raise RuntimeError(
           "Cannot run in-container verifier: container is not running."
       )
 
-    # 1. Kill the agent's tmux server and any lingering background processes first
-    #    and wipe /logs/verifier and /tests so pre-created reward.txt files are destroyed.
+    # 1. Kill the agent's tmux server AND all lingering background processes (nohup/setsid)
+    #    by iterating /proc/[0-9]* in pure bash (skipping PID 1 and $$), then wipe
+    #    /logs/verifier and /tests so any pre-created reward.txt is destroyed.
     _run_docker_cmd(
         [
             "exec",
@@ -818,6 +983,12 @@ class DockerTmuxSession:
             "-c",
             (
                 "tmux kill-server 2>/dev/null || true; "
+                "for p in /proc/[0-9]*; do "
+                '  pid="${p#/proc/}"; '
+                '  if [ "$pid" != "1" ] && [ "$pid" != "$$" ]; then '
+                '    kill -9 "$pid" 2>/dev/null || true; '
+                "  fi; "
+                "done; "
                 "rm -rf /logs/verifier /tests && mkdir -p /logs/verifier /tests"
             ),
         ],
@@ -843,13 +1014,13 @@ class DockerTmuxSession:
           check=True,
       )
 
-    # 3. Execute /tests/test.sh inside /workspace with timeout handling
+    # 3. Execute /tests/test.sh inside self.workdir with timeout handling
     try:
       exec_proc = _run_docker_cmd(
           [
               "exec",
               "-w",
-              "/workspace",
+              self.workdir,
               self.container_name,
               "bash",
               "/tests/test.sh",
@@ -941,37 +1112,68 @@ class LocalTmuxSession:
     self._started = True
     time.sleep(0.08)
 
-  def _get_pane_current_command(self) -> str:
-    proc = subprocess.run(
-        [
-            "/usr/bin/tmux",
-            "-S",
-            self._socket_path,
-            "list-panes",
-            "-t",
-            self.session_name,
-            "-F",
-            "#{pane_current_command}",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    return (proc.stdout or "").strip().splitlines()[0] if proc.stdout else ""
-
   def send_keystrokes(self, keystrokes: str, duration: float = 0.2) -> None:
-    lines = keystrokes.split("\n")
-    for i, line in enumerate(lines):
-      if line:
-        subprocess.run(
-            ["/usr/bin/tmux", "-S", self._socket_path, "send-keys", "-t", self.session_name, "-l", line],
-            check=True,
-        )
-      if i < len(lines) - 1:
-        subprocess.run(
-            ["/usr/bin/tmux", "-S", self._socket_path, "send-keys", "-t", self.session_name, "Enter"],
-            check=True,
-        )
+    stripped = keystrokes.strip()
+    if is_tmux_special_key(stripped):
+      subprocess.run(
+          [
+              "/usr/bin/tmux",
+              "-S",
+              self._socket_path,
+              "send-keys",
+              "-t",
+              self.session_name,
+              "--",
+              stripped,
+          ],
+          check=True,
+      )
+    else:
+      lines = keystrokes.split("\n")
+      for i, line in enumerate(lines):
+        if line:
+          if is_tmux_special_key(line.strip()):
+            subprocess.run(
+                [
+                    "/usr/bin/tmux",
+                    "-S",
+                    self._socket_path,
+                    "send-keys",
+                    "-t",
+                    self.session_name,
+                    "--",
+                    line.strip(),
+                ],
+                check=True,
+            )
+          else:
+            subprocess.run(
+                [
+                    "/usr/bin/tmux",
+                    "-S",
+                    self._socket_path,
+                    "send-keys",
+                    "-t",
+                    self.session_name,
+                    "-l",
+                    "--",
+                    line,
+                ],
+                check=True,
+            )
+        if i < len(lines) - 1:
+          subprocess.run(
+              [
+                  "/usr/bin/tmux",
+                  "-S",
+                  self._socket_path,
+                  "send-keys",
+                  "-t",
+                  self.session_name,
+                  "Enter",
+              ],
+              check=True,
+          )
 
     wait_sec = min(max(float(duration), 0.05), 60.0)
     time.sleep(wait_sec)
@@ -1005,7 +1207,6 @@ class LocalTmuxSession:
       timeout_sec: float = 900.0,
   ) -> tuple[bool, float, str]:
     """Host-fallback verifier used only in unit tests (`--allow-host-fallback`)."""
-    # Kill the agent's tmux session before running verifier
     if self._started:
       subprocess.run(
           ["/usr/bin/tmux", "-S", self._socket_path, "kill-server"],
@@ -1026,7 +1227,6 @@ class LocalTmuxSession:
           target = tests_dir / rel_name
           target.parent.mkdir(parents=True, exist_ok=True)
           target.write_text(content)
-      # Only rewrite /logs/verifier and /tests/ prefix in host-fallback unit test mode
       patched_script = re.sub(
           r"(?<![\w/])/logs/verifier\b", str(logs_dir), test_sh_script
       )
@@ -1087,6 +1287,9 @@ class TerminalBenchTask:
   forbidden_leak_tokens: list[str] = field(default_factory=list)
   docker_image: str = DEFAULT_DOCKER_IMAGE
   dockerfile_path: Path | None = None
+  workdir: str = "/workspace"
+  skills_dir: str | None = None
+  task_skills: list[SkillDocument] = field(default_factory=list)
   verifier_timeout_sec: float = 900.0
   agent_timeout_sec: float = 900.0
 
@@ -1176,14 +1379,25 @@ class Terminus2LocalRunner:
       shutil.rmtree(workspace_dir)
     workspace_dir.mkdir(parents=True, exist_ok=True)
 
-    # 2. Populate ONLY task setup files and evolved skills (NO verifier files!)
+    # 2. Populate ONLY task setup files and skills (NO verifier files!)
     task.setup_fn(workspace_dir)
-    if harness.skills:
+    effective_workdir = (task.workdir or "/workspace").rstrip("/") or "/"
+    effective_skills_dir = (
+        task.skills_dir
+        if task.skills_dir
+        else f"{effective_workdir}/.skills"
+    )
+    all_trial_skills = list(task.task_skills) + list(harness.skills)
+    skills_staging_dir: Path | None = None
+    if all_trial_skills:
+      # Materialize skills in workspace_dir/.skills for local access and also stage
+      # for task.skills_dir (e.g. /skills in Harbor hello-skills) inside container
       skills_root = workspace_dir / ".skills"
-      for skill in harness.skills:
+      for skill in all_trial_skills:
         s_dir = skills_root / skill.name
         s_dir.mkdir(parents=True, exist_ok=True)
         (s_dir / "SKILL.md").write_text(skill.to_markdown())
+      skills_staging_dir = skills_root
 
     session_id = f"rrsi_{task.task_id}_{harness.version}_s{seed}"
     task_image = task.docker_image or self.docker_image
@@ -1196,6 +1410,9 @@ class Terminus2LocalRunner:
           session_name=session_id,
           workspace_dir=workspace_dir,
           image_tag=task_image,
+          workdir=effective_workdir,
+          skills_dir=effective_skills_dir,
+          skills_host_dir=skills_staging_dir,
       )
     else:
       tmux = LocalTmuxSession(
@@ -1210,6 +1427,8 @@ class Terminus2LocalRunner:
     history_summary = ""
     infra_error = False
     infra_error_msg = ""
+    model_validation_failed = False
+    model_validation_msg = ""
     hit_token_cap = False
     passed = False
     reward = 0.0
@@ -1251,9 +1470,15 @@ class Terminus2LocalRunner:
             history_summary = f"[Context Summary]: {sum_res.content}\n\n"
           except LLMConfigurationError:
             raise
-          except (LLMInfrastructureError, LLMResponseValidationError) as exc:
+          except LLMInfrastructureError as exc:
+            # External infrastructure error (HTTP 429/5xx/network timeout): exclude pair
             infra_error = True
-            infra_error_msg = f"Summarizer error: {exc}"
+            infra_error_msg = f"Summarizer infra error: {exc}"
+            break
+          except LLMResponseValidationError as exc:
+            # Harness/model-induced validation failure (e.g. MAX_TOKENS): score as 0.0
+            model_validation_failed = True
+            model_validation_msg = f"Summarizer validation failure (scored 0.0): {exc}"
             break
 
         effective_terminal_state = history_summary + intercepted_pane
@@ -1269,6 +1494,8 @@ class Terminus2LocalRunner:
         full_prompt = harness.render_prompt(
             instruction=task.instruction,
             terminal_state=effective_terminal_state,
+            skills_base_dir=effective_skills_dir,
+            extra_skills=task.task_skills,
         )
 
         try:
@@ -1284,9 +1511,17 @@ class Terminus2LocalRunner:
         except LLMConfigurationError:
           # Never swallow configuration errors (HTTP 400/401/403/404)
           raise
-        except (LLMInfrastructureError, LLMResponseValidationError) as exc:
+        except LLMInfrastructureError as exc:
+          # External infrastructure error (HTTP 429/5xx/network timeout): exclude pair
           infra_error = True
-          infra_error_msg = f"Rollout LLM error at turn {turn_idx}: {exc}"
+          infra_error_msg = f"Rollout LLM infra error at turn {turn_idx}: {exc}"
+          break
+        except LLMResponseValidationError as exc:
+          # Harness/model-induced validation failure (MAX_TOKENS or invalid JSON): score as 0.0
+          model_validation_failed = True
+          model_validation_msg = (
+              f"Rollout validation failure at turn {turn_idx} (scored 0.0): {exc}"
+          )
           break
 
         policy_tokens += llm_res.total_tokens
@@ -1328,14 +1563,20 @@ class Terminus2LocalRunner:
           pending_completion = False
 
       # 3. Post-Loop Verification: runs inside the container ONLY after agent loop stops
-      if not infra_error:
+      if infra_error:
+        passed, reward, verify_msg = False, 0.0, f"INFRA_ERROR: {infra_error_msg}"
+      elif model_validation_failed:
+        passed, reward, verify_msg = (
+            False,
+            0.0,
+            f"MODEL_VALIDATION_FAILURE: {model_validation_msg}",
+        )
+      else:
         passed, reward, verify_msg = tmux.run_in_container_verifier(
             test_sh_script=task.verifier_test_sh,
             extra_test_files=task.verifier_extra_files,
             timeout_sec=task.verifier_timeout_sec,
         )
-      else:
-        passed, reward, verify_msg = False, 0.0, f"INFRA_ERROR: {infra_error_msg}"
 
     finally:
       tmux.close()

@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import random
 import tempfile
 import unittest
 
-from rrsi_exp.gemini_tiered_client import GeminiModelConfig, GeminiTieredRouter
+from rrsi_exp.gemini_tiered_client import (
+    GeminiModelConfig,
+    GeminiTieredRouter,
+    LLMInfrastructureError,
+    LLMResponseValidationError,
+)
 from rrsi_exp.rrsi_optimizer import (
-    RRSIGateResult,
     RRSIHarnessOptimizer,
     RRSIRegularizationConfig,
     calibrate_noise_band_delta,
@@ -18,6 +23,8 @@ from rrsi_exp.rrsi_optimizer import (
     compute_rrsi_acceptance_gate,
 )
 from rrsi_exp.terminus2_local_harness import (
+    SkillDocument,
+    TerminalBenchTask,
     Terminus2HarnessConfig,
     Terminus2LocalRunner,
     TrajectoryRecord,
@@ -49,26 +56,220 @@ def _make_traj(
 
 
 class RRSIGateAndScheduleTests(unittest.TestCase):
-  """Verifies RRSI Algorithm 1 & 2, gate statistical power, and infra-error exclusion."""
+  """Verifies RRSI Algorithm 1 & 2, gate statistical power, and anti-gaming guards."""
 
-  def test_cosine_edit_budget_schedule_matches_rrsi_eq9(self) -> None:
-    """Verifies cosine schedule goes from b_max=4 down to b_min=1 over T=20."""
-    budgets = [
+  def test_cosine_edit_budget_schedule_long_and_short_runs(self) -> None:
+    """[P0 #4] Verifies cosine schedule anneals b_max=4 -> b_min=1 on both T=20 and T=5."""
+    budgets_20 = [
         compute_cosine_edit_budget(r, total_rounds=20, b_min=1, b_max=4)
         for r in range(1, 21)
     ]
-    self.assertEqual(budgets[0], 4)
-    self.assertEqual(budgets[-1], 1)
-    # Schedule must be monotonically non-increasing
-    for a, b in zip(budgets, budgets[1:]):
+    self.assertEqual(budgets_20[0], 4)
+    self.assertEqual(budgets_20[-1], 1)
+    for a, b in zip(budgets_20, budgets_20[1:]):
       self.assertGreaterEqual(a, b)
+
+    # Short 5-round run must also anneal from 4 down to 1: [4, 3, 2, 1, 1]
+    budgets_5 = [
+        compute_cosine_edit_budget(r, total_rounds=5, b_min=1, b_max=4)
+        for r in range(1, 6)
+    ]
+    self.assertEqual(budgets_5, [4, 3, 2, 1, 1])
+
+  def test_proposer_cannot_game_structural_novelty_via_targeted_components(self) -> None:
+    """[P0 #1] Verifies self-reported targeted_components cannot inflate nu_t(H')."""
+    captured_prompts: list[str] = []
+
+    def fake_responder(tier, model_name, prompt, system_instruction=None, call_tag="general", seed=None):
+      captured_prompts.append(prompt)
+      # Proposer edits `skills` (or `completion_gate_prompt`) and tries to claim
+      # "memory", "client_tool", and "subagent" in `targeted_components`.
+      return json.dumps({
+          "mutation_summary": "Attempt to claim memory/subagent novelty while editing skills.",
+          "targeted_components": ["skill", "memory", "client_tool", "subagent"],
+          "edited_loci": ["skills"],
+          "skills": [{
+              "name": "gen-verify",
+              "description": "General check",
+              "body_markdown": "Run ls -la",
+          }],
+      })
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+      work_dir = Path(tmpdir)
+      router = GeminiTieredRouter(
+          config=GeminiModelConfig(api_key=None),
+          simulated_responder=fake_responder,
+      )
+      runner = Terminus2LocalRunner(
+          router=router,
+          use_docker=False,
+          allow_host_fallback=True,
+          allowed_runs_root=work_dir / "runs",
+      )
+      opt = RRSIHarnessOptimizer(router=router, runner=runner, work_dir=work_dir)
+      h0 = Terminus2HarnessConfig(
+          version="H0",
+          skills=[SkillDocument(name="init-skill", description="Init", body_markdown="Body")],
+      )
+      cand = opt.propose_candidate(
+          parent=h0,
+          evolve_trajectories=[],
+          round_idx=1,
+          candidate_slot=1,
+          new_version="H1",
+          b_t=1,
+          sigma_t=0,
+          untried_u_t=[],
+          unproductive_b_t=[],
+      )
+      # edited_components must ONLY contain ["skill"] (from 1-to-1 LOCUS_TO_RRSI_COMPONENT),
+      # ignoring self-reported "memory", "client_tool", "subagent"!
+      self.assertEqual(cand.edited_loci, ["skills"])
+      self.assertEqual(cand.edited_components, ["skill"])
+
+      # Once "skill" has been accepted once (count=1), editing `skills` again must have nu_t = 0!
+      inc = [_make_traj(f"t_{i}", "H0", 0, 0.5, tokens=2000) for i in range(5)]
+      cand_trajs = [_make_traj(f"t_{i}", "H1", 0, 0.5, tokens=2050) for i in range(5)]
+      gate = compute_rrsi_acceptance_gate(
+          incumbent_trajs=inc,
+          candidate_trajs=cand_trajs,
+          s_star=0.5,
+          candidate_components=cand.edited_components,
+          accepted_component_counts={"skill": 1},
+          config=RRSIRegularizationConfig(noise_band_delta=0.017),
+      )
+      self.assertEqual(gate.structural_novelty_nu, 0)
+      self.assertFalse(gate.passed)
+
+  def test_propose_candidate_shows_all_five_loci_and_applies_only_declared_edited_loci(self) -> None:
+    """[P0 #3 & P0 #5] Verifies all 5 parent loci are shown and only declared edited_loci[:b_t] are applied."""
+    captured_proposer_prompts: list[str] = []
+
+    def fake_responder(tier, model_name, prompt, system_instruction=None, call_tag="general", seed=None):
+      captured_proposer_prompts.append(prompt)
+      # Proposer declares `edited_loci: ["summarization_prompt"]` under budget b_t=1,
+      # but also echoes a modified `completion_gate_prompt` and `system_prompt_template`.
+      # Because `completion_gate_prompt` is NOT in `edited_loci[:1]`, it must NOT be applied!
+      return json.dumps({
+          "mutation_summary": "Update summarization prompt only.",
+          "targeted_components": ["context_mgmt"],
+          "edited_loci": ["summarization_prompt", "completion_gate_prompt"],
+          "completion_gate_prompt": "MODIFIED GATE THAT SHOULD NOT BE APPLIED {terminal_output}",
+          "summarization_prompt": "NEW SUMMARIZATION PROMPT: {history}",
+          "system_prompt_template": "MODIFIED SYSTEM PROMPT {instruction} {terminal_state} {skills_section}",
+      })
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+      work_dir = Path(tmpdir)
+      router = GeminiTieredRouter(
+          config=GeminiModelConfig(api_key=None),
+          simulated_responder=fake_responder,
+      )
+      runner = Terminus2LocalRunner(
+          router=router,
+          use_docker=False,
+          allow_host_fallback=True,
+          allowed_runs_root=work_dir / "runs",
+      )
+      opt = RRSIHarnessOptimizer(router=router, runner=runner, work_dir=work_dir)
+      parent = Terminus2HarnessConfig(
+          version="H0",
+          skills=[
+              SkillDocument(
+                  name="parent-skill-alpha",
+                  description="Alpha skill description",
+                  body_markdown="UNIQUE_SKILL_BODY_MARKER_123",
+              )
+          ],
+      )
+      cand = opt.propose_candidate(
+          parent=parent,
+          evolve_trajectories=[],
+          round_idx=1,
+          candidate_slot=1,
+          new_version="H1",
+          b_t=1,
+          sigma_t=0,
+          untried_u_t=[],
+          unproductive_b_t=[],
+      )
+      # P0 #5: Verify all 5 parent loci were included in the Proposer prompt
+      sent_prompt = captured_proposer_prompts[0]
+      self.assertIn("1. system_prompt_template:", sent_prompt)
+      self.assertIn("2. completion_gate_prompt:", sent_prompt)
+      self.assertIn("3. summarization_prompt:", sent_prompt)
+      self.assertIn("4. observation_interceptor_code:", sent_prompt)
+      self.assertIn("5. skills:", sent_prompt)
+      self.assertIn("UNIQUE_SKILL_BODY_MARKER_123", sent_prompt)
+
+      # P0 #3: With b_t=1 and edited_loci=["summarization_prompt", "completion_gate_prompt"],
+      # ONLY "summarization_prompt" (the first declared locus within b_t=1) is applied!
+      self.assertEqual(cand.edited_loci, ["summarization_prompt"])
+      self.assertEqual(cand.edited_components, ["context_mgmt"])
+      self.assertEqual(cand.summarization_prompt, "NEW SUMMARIZATION PROMPT: {history}")
+      self.assertEqual(cand.completion_gate_prompt, parent.completion_gate_prompt)
+      self.assertEqual(cand.system_prompt_template, parent.system_prompt_template)
+
+  def test_model_validation_failure_scored_as_zero_while_infra_error_excluded(self) -> None:
+    """[P1 #1] Verifies LLMResponseValidationError (MAX_TOKENS/bad JSON) is scored as 0.0 (infra_error=False)."""
+    task = TerminalBenchTask(
+        task_id="dummy_task",
+        instruction="Echo ok",
+        setup_fn=lambda ws: None,
+        verifier_test_sh="#!/bin/bash\necho 1 > /logs/verifier/reward.txt\n",
+    )
+
+    def validation_failing_responder(tier, model_name, prompt, system_instruction=None, call_tag="general", seed=None):
+      raise LLMResponseValidationError("Response truncated (finishReason='MAX_TOKENS')")
+
+    def infra_failing_responder(tier, model_name, prompt, system_instruction=None, call_tag="general", seed=None):
+      raise LLMInfrastructureError("HTTP 503 Service Unavailable after retries")
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+      runs_root = Path(tmpdir) / "runs"
+      runs_root.mkdir(parents=True)
+      h0 = Terminus2HarnessConfig(version="H0", max_turns=2)
+
+      # 1. LLMResponseValidationError -> infra_error=False, passed=False, reward=0.0
+      router_val = GeminiTieredRouter(
+          config=GeminiModelConfig(api_key=None, max_retries=0),
+          simulated_responder=validation_failing_responder,
+      )
+      runner_val = Terminus2LocalRunner(
+          router=router_val,
+          use_docker=False,
+          allow_host_fallback=True,
+          allowed_runs_root=runs_root,
+      )
+      rec_val = runner_val.run_trial(h0, task, runs_root / "val_fail_trial", seed=0)
+      self.assertFalse(rec_val.infra_error)
+      self.assertFalse(rec_val.passed)
+      self.assertEqual(rec_val.reward, 0.0)
+      self.assertIn("MODEL_VALIDATION_FAILURE", rec_val.verification_message)
+
+      # 2. LLMInfrastructureError -> infra_error=True (excluded from gate)
+      router_inf = GeminiTieredRouter(
+          config=GeminiModelConfig(api_key=None, max_retries=0),
+          simulated_responder=infra_failing_responder,
+      )
+      runner_inf = Terminus2LocalRunner(
+          router=router_inf,
+          use_docker=False,
+          allow_host_fallback=True,
+          allowed_runs_root=runs_root,
+      )
+      rec_inf = runner_inf.run_trial(h0, task, runs_root / "infra_fail_trial", seed=0)
+      self.assertTrue(rec_inf.infra_error)
+      self.assertFalse(rec_inf.passed)
+      self.assertEqual(rec_inf.reward, 0.0)
 
   def test_rrsi_gate_above_and_within_noise_band_rules(self) -> None:
     """Verifies RRSI Algorithm 2 stability floor, cost rule (Eq. 7), and fallback rule (Eq. 17)."""
     cfg = RRSIRegularizationConfig(noise_band_delta=0.017)
     inc = [_make_traj(f"t_{i}", "H0", s, 0.5, tokens=2000) for i in range(10) for s in (0, 1)]
 
-    # 1. Gain +0.10 > delta=0.017 with +20% token growth (allowed: 0.10 + 44.5*0.10 = 4.55) -> PASS
+    # 1. Gain +0.10 > delta=0.017 with +20% token growth -> PASS
     cand_good = [
         _make_traj(f"t_{i}", "H1", s, 1.0 if i < 6 else 0.0, tokens=2400)
         for i in range(10)
@@ -155,12 +356,9 @@ class RRSIGateAndScheduleTests(unittest.TestCase):
     self.assertEqual(res_drop.admissibility_branch, "rejected_stability_floor")
 
   def test_infra_errors_excluded_from_both_arms_not_scored_as_zero(self) -> None:
-    """[P0 #1] Verifies infra_error pairs are excluded from both arms and >20% aborts."""
+    """Verifies infra_error pairs are excluded from both arms and >20% aborts."""
     cfg = RRSIRegularizationConfig(noise_band_delta=0.017, max_infra_error_rate=0.20)
     inc = [_make_traj(f"t_{i}", "H0", 0, 1.0, tokens=2000) for i in range(10)]
-    # Candidate passes all 9 valid tasks (1.0) and has 1 infra_error on t_0.
-    # If t_0 were scored as 0.0, candidate_score would drop to 0.90 and fail!
-    # With proper pair exclusion, both arms are scored on t_1..t_9 (1.0 vs 1.0).
     cand = [_make_traj("t_0", "H1", 0, 0.0, tokens=0, infra_error=True)] + [
         _make_traj(f"t_{i}", "H1", 0, 1.0, tokens=1800) for i in range(1, 10)
     ]
@@ -177,7 +375,6 @@ class RRSIGateAndScheduleTests(unittest.TestCase):
     self.assertAlmostEqual(res.candidate_score, 1.0, places=4)
     self.assertTrue(res.passed)
 
-    # Now make 4/10 pairs fail with infra_error (40% > 20%) -> must abort cleanly
     cand_many_err = [
         _make_traj(f"t_{i}", "H2", 0, 0.0, infra_error=(i < 4))
         for i in range(10)
@@ -195,7 +392,7 @@ class RRSIGateAndScheduleTests(unittest.TestCase):
     self.assertEqual(res_abort.admissibility_branch, "rejected_infra_error")
 
   def test_gate_statistical_power_for_realistic_improvements(self) -> None:
-    """[Opus Review Gate Power Test] Verifies high acceptance power for true +7.5pp gains on M=15 tasks."""
+    """Verifies high acceptance power for true +8pp gains on M=15 tasks."""
     rng = random.Random(20261023)
     cfg = RRSIRegularizationConfig(noise_band_delta=0.017)
     num_tasks = 15
@@ -203,16 +400,14 @@ class RRSIGateAndScheduleTests(unittest.TestCase):
     n_simulations = 200
     accepted_count = 0
 
-    # Baseline task pass probabilities around 0.40; candidate improves by +8pp (0.48)
     base_probs = [0.25 + 0.02 * i for i in range(num_tasks)]
     true_gain = 0.08
 
-    for sim in range(n_simulations):
+    for _ in range(n_simulations):
       inc_trajs = []
       cand_trajs = []
       for i, p in enumerate(base_probs):
         for s in range(k_seeds):
-          # Coupled base draw with low trial noise so true +8pp improvement manifests
           u = rng.random()
           inc_pass = 1.0 if u < p else 0.0
           cand_pass = 1.0 if u < min(0.98, p + true_gain) else 0.0
@@ -231,7 +426,6 @@ class RRSIGateAndScheduleTests(unittest.TestCase):
         accepted_count += 1
 
     power = accepted_count / n_simulations
-    # Old permutation+Bonferroni gate had ~0% power on 15 tasks; RRSI gate has >75% power!
     self.assertGreaterEqual(
         power,
         0.75,
@@ -254,7 +448,7 @@ class RRSIGateAndScheduleTests(unittest.TestCase):
     self.assertGreaterEqual(ci_high, ci_low)
 
   def test_checkpoint_save_and_resume_restores_full_state(self) -> None:
-    """[P0 #3] Verifies checkpoints store and restore champion, archive, edit_history, and s_star."""
+    """Verifies checkpoints store and restore champion, archive, edit_history, and s_star."""
     with tempfile.TemporaryDirectory() as tmpdir:
       work_dir = Path(tmpdir)
       router = GeminiTieredRouter(

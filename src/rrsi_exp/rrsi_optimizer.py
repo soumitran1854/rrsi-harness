@@ -1,36 +1,50 @@
 """RRSI (arXiv:2609.24972) + AIDE^2 (arXiv:2609.26457) Optimizer for Terminus-2.
 
-Paper-Faithful v0.3.0 Implementation (`papers/rrsi.pdf` Algorithms 1 & 2, Table 5):
+Paper-Faithful v0.4.0 Implementation (`papers/rrsi.pdf` Algorithms 1 & 2, Table 5):
 1. Cosine-Annealed Atomic Edit Budget (`rrsi.pdf` Eq. 4 & 9, Table 5):
-   b_t = floor(b_min + (b_max - b_min) * 0.5 * (1 + cos(pi * t / T)))
-   with b_max=4, b_min=1 over T=20 rounds.
-2. Full Edit History Shown to Proposer (`rrsi.pdf` Eq. 10, AIDE^2 Eq. 3):
+   b_t = floor(b_min + (b_max - b_min) * 0.5 * (1 + cos(pi * t / (T - 1))))
+   with b_max=4, b_min=1 over T=num_iterations rounds (default T=20 in Table 5),
+   annealing from b_max=4 at round 1 down to b_min=1 at round T.
+2. Full 5-Locus Parent Inspection & Strict `edited_loci` Application:
+   - Shows all 5 parent loci (`system_prompt_template`, `completion_gate_prompt`,
+     `summarization_prompt`, `observation_interceptor_code`, and full `skills`
+     definitions) to the Proposer (`gemini-4-argon`).
+   - Enforces the edit budget `b_t` on `proposal["edited_loci"]` BEFORE applying
+     edits and applies ONLY the loci declared in `edited_loci[:b_t]`.
+3. Anti-Gaming Structural Novelty (`nu_t(H')`):
+   - Derives `candidate.edited_components` strictly and exclusively from
+     `actually_changed_loci` via the 1-to-1 `LOCUS_TO_RRSI_COMPONENT` mapping,
+     never trusting self-reported `targeted_components` or component aliases.
+4. Full Edit History Shown to Proposer (`rrsi.pdf` Eq. 10, AIDE^2 Eq. 3):
    L_t = {(t_i, l_i, h_i, d_i, delta_S_i, delta_C_i, a_i)} so the Proposer has
    full empirical feedback for Evidence-Aware Credit Assignment and Lasso/L1
    Structural Pruning. (Optional `hide_scores_from_proposer=True` remains
    available for hybrid ablations.)
-3. Structured Exploration with Stall Detection (`rrsi.pdf` Algorithm 1, Eq. 13):
+5. Structured Exploration with Stall Detection (`rrsi.pdf` Algorithm 1, Eq. 13):
    Stall indicator sigma_t = I[S_hat_t - S_hat_{max(0, t-w)} <= delta] over
    window w=3. Generates m=2 candidates per round, reserving m_draft=1 slot for
    untried components U_t = K \\ T_t when stalled.
-4. Lasso/L1-Style Structural Pruning Window (`rrsi.pdf` Eq. 11 & 14):
+6. Lasso/L1-Style Structural Pruning Window (`rrsi.pdf` Eq. 11 & 14):
    Over window n_prune=4, components with best recent gain g_t(l) <= 0 form
    B_t = {l in T_t : g_t(l) <= 0} and are passed to the Proposer as explicit
    deletion/revert targets. Pre-rollout simplicity pruning runs BEFORE trials
    so the scored harness is identical to the kept/diffed harness.
-5. RRSI Noise-Band Acceptance Gate (`rrsi.pdf` Algorithm 2, Eq. 5, 7, 15-17, Table 5):
+7. RRSI Noise-Band Acceptance Gate (`rrsi.pdf` Algorithm 2, Eq. 5, 7, 15-17, Table 5):
    - Noise band delta=0.017 (calibrated via half-splitting repeated H0 runs in
      `calibrate_noise_band_delta()`).
    - Stability floor: S_hat(H') >= S* - delta.
    - Gain clears noise band (delta_S > delta): admissible iff
      delta_C <= beta_0 + beta_1 * delta_S (beta_0=0.10, beta_1=44.5).
    - Inside noise band (delta_S <= delta): admissible iff
-     w_s * delta_S - w_c * delta_C + w_n * nu_t(H') > 0 (w_s=0.0 for coding).
+     w_s * delta_S - w_c * delta_C + w_n * nu_t(H') > 0
+     (Table 5 specifies w_s=0.0 for coding; w_c=1.0 and w_n=0.10 are explicit
+     repository defaults for Eq. 17).
    - Task-clustered paired bootstrap 95% CI (10,000 resamples, `rrsi.pdf`
      Appendix E.2) and sign-flip permutation p-value are logged as diagnostics.
-6. Live-Run Reliability & Crash Safety:
-   - Excludes `(task_id, seed)` pairs with `infra_error=True` from BOTH arms
-     in `compute_rrsi_acceptance_gate()` (never scores infra failures as 0.0).
+8. Live-Run Reliability & Crash Safety:
+   - Excludes `(task_id, seed)` pairs with external `infra_error=True` from BOTH
+     arms in `compute_rrsi_acceptance_gate()`, while scoring harness/model
+     validation failures (`MAX_TOKENS`, invalid JSON) as `0.0`.
    - Catches transient `LLMInfrastructureError` / `LLMResponseValidationError`
      in `propose_candidate()` so a single failed proposal never aborts the run.
    - Writes full resumable checkpoints (`champion`, `archive`, `edit_history`,
@@ -41,14 +55,13 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import copy
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 import difflib
 import itertools
 import json
 import math
 from pathlib import Path
 import random
-import re
 from typing import Any, Literal, Sequence
 
 from rrsi_exp.gemini_tiered_client import (
@@ -59,10 +72,6 @@ from rrsi_exp.gemini_tiered_client import (
     ModelTier,
 )
 from rrsi_exp.terminus2_local_harness import (
-    BASELINE_COMPLETION_GATE_PROMPT,
-    BASELINE_INTERCEPTOR_CODE,
-    BASELINE_SUMMARIZATION_PROMPT,
-    BASELINE_TERMINUS2_PROMPT_TEMPLATE,
     LOCUS_TO_RRSI_COMPONENT,
     RRSI_COMPONENTS,
     RRSI_COMPONENT_TO_LOCUS,
@@ -85,7 +94,22 @@ HARNESS_LOCI: tuple[str, ...] = (
 
 @dataclass
 class RRSIRegularizationConfig:
-  """Hyperparameters from RRSI Table 5 (Coding Domain, p. 22)."""
+  """Hyperparameters from RRSI Table 5 (Coding Domain, p. 22) + explicit repo defaults.
+
+  Paper-Specified Parameters (`papers/rrsi.pdf` Table 5, p. 22):
+  - `total_rounds` (T) = 20
+  - `trials_per_task_k` (k) = 2
+  - `b_max` = 4, `b_min` = 1
+  - `candidates_per_round_m` (m) = 2, `exploratory_slots_m_draft` (m_draft) = 1
+  - `noise_band_delta` (delta) = 0.017
+  - `stall_window_w` (w) = 3, `prune_window_n` (n_prune) = 4
+  - `cost_base_allowance_beta0` (beta_0) = 0.10, `cost_gain_slope_beta1` (beta_1) = 44.5
+  - `within_band_score_weight_ws` (w_s) = 0.0 (coding domain)
+
+  Explicit Repository Defaults / Assumptions (for Eq. 17 where Table 5 states w_c, w_n > 0):
+  - `within_band_cost_weight_wc` (w_c) = 1.0
+  - `within_band_novelty_weight_wn` (w_n) = 0.10
+  """
 
   # Schedule & evaluation budget (Table 5: T=20, k=2, b_min=1, b_max=4)
   total_rounds: int = 20
@@ -100,10 +124,11 @@ class RRSIRegularizationConfig:
   stall_window_w: int = 3
   prune_window_n: int = 4
 
-  # Cost-control & within-band admissibility (Table 5: beta_0=0.10, beta_1=44.5, w_s=0)
+  # Cost-control & within-band admissibility (Table 5: beta_0=0.10, beta_1=44.5, w_s=0.0)
   cost_base_allowance_beta0: float = 0.10
   cost_gain_slope_beta1: float = 44.5
   within_band_score_weight_ws: float = 0.0
+  # Explicit repository defaults for Eq. 17 (Table 5 specifies w_s=0, w_c>0, w_n>0):
   within_band_cost_weight_wc: float = 1.0
   within_band_novelty_weight_wn: float = 0.10
 
@@ -116,7 +141,7 @@ class RRSIRegularizationConfig:
   hide_scores_from_proposer: bool = False
   evaluation_mode: Literal["rrsi", "hybrid_three_split"] = "rrsi"
   proposer_tier: ModelTier = "argon"
-  critic_tier: ModelTier = "argon"
+  critic_tier: ModelTier = "pro"
   pruner_tier: ModelTier = "pro"
 
 
@@ -214,14 +239,19 @@ def compute_cosine_edit_budget(
 ) -> int:
   """RRSI Eq. 4 & Eq. 9 cosine-annealed atomic edit budget b_t.
 
-  At round t in {0, ..., T-1} (or 1-indexed round_idx in {1, ..., T}):
-    b_t = floor(b_min + (b_max - b_min) * 0.5 * (1 + cos(pi * t / T)))
+  For 1-indexed `round_idx` in `{1, ..., total_rounds}` (where `t = round_idx - 1`
+  runs from `0` to `total_rounds - 1`):
+    b_t = floor(b_min + (b_max - b_min) * 0.5 * (1 + cos(pi * t / max(1, total_rounds - 1))))
+  so round 1 starts at `b_max` and the final round `total_rounds` reaches `b_min`,
+  even on short runs (e.g. `total_rounds = 5` gives `4, 3, 2, 1, 1`).
   """
-  t = max(0, round_idx - 1)
-  cap_t = max(1, total_rounds)
-  if t >= cap_t:
+  if total_rounds <= 1:
     return b_min
-  cosine_factor = 0.5 * (1.0 + math.cos(math.pi * t / cap_t))
+  t = max(0, round_idx - 1)
+  denom = max(1, total_rounds - 1)
+  if t >= denom:
+    return b_min
+  cosine_factor = 0.5 * (1.0 + math.cos(math.pi * t / denom))
   b_t = int(math.floor(b_min + (b_max - b_min) * cosine_factor))
   return max(b_min, min(b_max, b_t))
 
@@ -332,7 +362,6 @@ def calibrate_noise_band_delta(
   mean_h0 = sum(
       sum(scores) / len(scores) for scores in valid_tasks.values()
   ) / len(valid_tasks)
-  # Ensure a small non-negative floor (Table 5 coding default 0.017 if empirical variance is 0 on deterministic simulator)
   calibrated_delta = round(max(mean_abs_diff, 0.017), 4)
   return {
       "calibrated_delta": calibrated_delta,
@@ -354,7 +383,9 @@ def compute_rrsi_acceptance_gate(
 
   1. Pairs incumbent and candidate trials by `(task_id, seed)`.
   2. Excludes any `(task_id, seed)` pair where EITHER arm had `infra_error=True`
-     (fixing P0 #1: infra errors are never scored as reward 0.0).
+     (external API/network failure after retries). Note that harness/model
+     validation errors (`MAX_TOKENS`, invalid JSON) set `infra_error=False` and
+     are scored as `0.0`.
   3. Checks stability floor: S_hat(H') >= S* - delta (Eq. 5).
   4. Checks gain-dependent cost rule (Eq. 7) when delta_S > delta:
        delta_C <= beta_0 + beta_1 * delta_S
@@ -456,6 +487,8 @@ def compute_rrsi_acceptance_gate(
   delta_c = (cand_tokens - inc_tokens) / max(inc_tokens, 1.0)
 
   # Structural novelty nu_t(H') (`rrsi.pdf` Eq. 15)
+  # Computed strictly from candidate_components (which are derived 1-to-1 from
+  # actually_changed_loci, never from self-reported targeted_components).
   cand_comp_set = set(candidate_components)
   structural_novelty_nu = sum(
       1
@@ -763,7 +796,7 @@ class RRSIHarnessOptimizer:
       untried_u_t: list[str],
       unproductive_b_t: list[str],
   ) -> Terminus2HarnessConfig:
-    """Calls `gemini-4-argon` with RRSI Eq. 10 history, stall state, and pruning targets."""
+    """Calls `gemini-4-argon` with all 5 parent loci, RRSI Eq. 10 history, and budget b_t."""
     failure_summaries = []
     for tr in evolve_trajectories:
       if not tr.passed and not tr.infra_error:
@@ -814,31 +847,47 @@ class RRSIHarnessOptimizer:
           "simplifying edits in B_t."
       )
 
+    parent_skills_json = json.dumps(
+        [
+            {
+                "name": s.name,
+                "description": s.description,
+                "body_markdown": s.body_markdown,
+            }
+            for s in parent.skills
+        ],
+        indent=2,
+    )
+
     proposer_prompt = (
         f"You are the RRSI Meta-Architect (`gemini-4-argon`) evolving a Terminus-2 "
         f"Agent Harness from {parent.version} -> {new_version} (Round {round_idx}, Slot {candidate_slot}).\n\n"
         f"RRSI REGULARIZATION CONSTRAINTS (arXiv:2609.24972):\n"
-        f"- Cosine Atomic Edit Budget b_t = {b_t} (you may modify AT MOST {b_t} loci).\n"
-        f"- Valid RRSI components K = {list(RRSI_COMPONENTS)}.\n"
+        f"- Cosine Atomic Edit Budget b_t = {b_t}: you may list AT MOST {b_t} loci in `edited_loci`, "
+        f"and ONLY loci listed in `edited_loci[:{b_t}]` will be applied.\n"
+        f"- Valid Terminus-2 loci: {list(HARNESS_LOCI)}.\n"
+        f"- 1-to-1 Locus-to-Component Mapping: {json.dumps(LOCUS_TO_RRSI_COMPONENT)}.\n"
         f"- Anti-Overfitting Rule: NEVER reference task-specific filenames, URLs, "
         f"endpoints, or expected numeric outputs. Only propose generalizable Linux "
         f"CLI engineering, self-verification, and observation plumbing mechanisms."
         f"{exploratory_directive}{pruning_directive}\n\n"
         f"HISTORICAL EDIT LEDGER L_t (Eq. 10):\n"
         f"{json.dumps(history_payload, indent=2)}\n\n"
-        f"CURRENT PARENT HARNESS ({parent.version}):\n"
-        f"- completion_gate_prompt: {parent.completion_gate_prompt!r}\n"
-        f"- observation_interceptor_code:\n{parent.observation_interceptor_code}\n"
-        f"- skills: {[s.name for s in parent.skills]}\n\n"
+        f"CURRENT PARENT HARNESS ({parent.version}) — ALL 5 LOCI:\n"
+        f"1. system_prompt_template:\n{parent.system_prompt_template}\n\n"
+        f"2. completion_gate_prompt:\n{parent.completion_gate_prompt}\n\n"
+        f"3. summarization_prompt:\n{parent.summarization_prompt}\n\n"
+        f"4. observation_interceptor_code:\n{parent.observation_interceptor_code}\n\n"
+        f"5. skills:\n{parent_skills_json}\n\n"
         f"DIAGNOSED EVOLVE-SET FAILURES ({len(failure_summaries)} failed trials):\n"
         f"{json.dumps(failure_summaries[:8], indent=2)}\n\n"
         "Return a JSON object with keys:\n"
         '- "mutation_summary": concise falsifiable hypothesis and explanation\n'
         '- "targeted_components": list of RRSI components from K\n'
-        '- "edited_loci": list of modified Terminus-2 loci (at most b_t)\n'
-        '- "completion_gate_prompt": updated completion gate string\n'
+        '- "edited_loci": list of modified Terminus-2 loci (at most b_t; ONLY these loci are applied)\n'
+        '- "completion_gate_prompt": updated completion gate string (must preserve {terminal_output})\n'
         '- "observation_interceptor_code": updated Python function `def intercept_observation(terminal_output: str, turn_idx: int) -> str:`\n'
-        '- "system_prompt_template": updated system prompt (must preserve {instruction} and {terminal_state})\n'
+        '- "system_prompt_template": updated system prompt (must preserve {instruction}, {terminal_state}, and {skills_section})\n'
         '- "summarization_prompt": updated summarization prompt (must preserve {history})\n'
         '- "skills": list of {"name", "description", "body_markdown"} objects\n'
     )
@@ -851,9 +900,6 @@ class RRSIHarnessOptimizer:
         required_json_keys=(
             "mutation_summary",
             "edited_loci",
-            "completion_gate_prompt",
-            "observation_interceptor_code",
-            "skills",
         ),
         seed=round_idx * 1000 + candidate_slot * 100 + 1,
         call_tag=f"propose:{parent.version}->{new_version}",
@@ -865,32 +911,43 @@ class RRSIHarnessOptimizer:
         proposal.get("mutation_summary", "RRSI candidate mutation")
     )
 
-    declared_loci = set(proposal.get("edited_loci") or [])
-    # Apply proposed fields when non-empty (or when explicitly declared in edited_loci)
-    if proposal.get("completion_gate_prompt") or (
-        "completion_gate_prompt" in declared_loci
-        and "completion_gate_prompt" in proposal
+    # P0 #3 Fix: Parse declared_loci in order, enforce budget b_t on declared_loci
+    # BEFORE applying edits, and apply ONLY the loci in allowed_declared_loci.
+    raw_declared = proposal.get("edited_loci") or []
+    declared_loci: list[str] = []
+    if isinstance(raw_declared, list):
+      for loc in raw_declared:
+        loc_str = str(loc)
+        if loc_str in HARNESS_LOCI and loc_str not in declared_loci:
+          declared_loci.append(loc_str)
+    allowed_declared_loci = set(declared_loci[:b_t])
+
+    if (
+        "completion_gate_prompt" in allowed_declared_loci
+        and proposal.get("completion_gate_prompt")
     ):
       candidate.completion_gate_prompt = str(proposal["completion_gate_prompt"])
-    if proposal.get("observation_interceptor_code") or (
-        "observation_interceptor_code" in declared_loci
-        and "observation_interceptor_code" in proposal
+    if (
+        "observation_interceptor_code" in allowed_declared_loci
+        and proposal.get("observation_interceptor_code")
     ):
       candidate.observation_interceptor_code = str(
           proposal["observation_interceptor_code"]
       )
-    if proposal.get("system_prompt_template") or (
-        "system_prompt_template" in declared_loci
-        and "system_prompt_template" in proposal
+    if (
+        "system_prompt_template" in allowed_declared_loci
+        and proposal.get("system_prompt_template")
     ):
       candidate.system_prompt_template = str(proposal["system_prompt_template"])
-    if proposal.get("summarization_prompt") or (
-        "summarization_prompt" in declared_loci
-        and "summarization_prompt" in proposal
+    if (
+        "summarization_prompt" in allowed_declared_loci
+        and proposal.get("summarization_prompt")
     ):
       candidate.summarization_prompt = str(proposal["summarization_prompt"])
-    if "skills" in proposal and isinstance(proposal["skills"], list) and (
-        proposal["skills"] or "skills" in declared_loci
+    if (
+        "skills" in allowed_declared_loci
+        and "skills" in proposal
+        and isinstance(proposal["skills"], list)
     ):
       candidate.skills = [
           SkillDocument(
@@ -903,26 +960,15 @@ class RRSIHarnessOptimizer:
       ][: self.config.max_skills_cap]
 
     actual_changed = detect_changed_loci(parent, candidate)
-    # Enforce cosine atomic edit budget ||z_t||_0 <= b_t
-    if len(actual_changed) > b_t:
-      for extra_locus in actual_changed[b_t:]:
-        candidate = revert_Single_locus(candidate, parent, extra_locus)
-      actual_changed = detect_changed_loci(parent, candidate)
-
     candidate.edited_loci = actual_changed
-    proposed_comps = [
-        str(c)
-        for c in proposal.get("targeted_components", [])
-        if str(c) in RRSI_COMPONENTS
-    ]
-    inferred_comps = [
+    # P0 #1 Fix: Compute edited_components strictly from actual_changed via the
+    # 1-to-1 LOCUS_TO_RRSI_COMPONENT mapping (never trusting self-reported
+    # targeted_components or aliases like "memory").
+    candidate.edited_components = [
         LOCUS_TO_RRSI_COMPONENT[loc]
         for loc in actual_changed
         if loc in LOCUS_TO_RRSI_COMPONENT
     ]
-    candidate.edited_components = list(
-        dict.fromkeys(proposed_comps + inferred_comps)
-    ) or ["control_flow"]
     return candidate
 
   def run_pre_rollout_leakage_critic(
@@ -948,7 +994,7 @@ class RRSIHarnessOptimizer:
         for s in candidate.skills
     ])
     critic_prompt = (
-        f"You are the RRSI Anti-Leakage & Benchmark-Hack Critic (`gemini-4-argon`).\n"
+        f"You are the RRSI Anti-Leakage & Benchmark-Hack Critic (`gemini-3.1-pro`).\n"
         f"Audit ALL 5 loci of candidate harness {candidate.version} BEFORE rollout:\n"
         f"1. system_prompt_template:\n{candidate.system_prompt_template}\n\n"
         f"2. completion_gate_prompt:\n{candidate.completion_gate_prompt}\n\n"
@@ -988,8 +1034,8 @@ class RRSIHarnessOptimizer:
   ) -> Terminus2HarnessConfig:
     """Runs structural & prompt simplicity pruning BEFORE trial rollouts.
 
-    Fixes P1: Ensures the exact harness evaluated on the evolve/selection tasks
-    is the harness that is kept and diffed.
+    Ensures the exact harness evaluated on the evolve/selection tasks is the
+    harness that is kept and diffed.
     """
     pruned = copy.deepcopy(candidate)
     pruned.skills = pruned.skills[: self.config.max_skills_cap]
@@ -1038,7 +1084,7 @@ class RRSIHarnessOptimizer:
         LOCUS_TO_RRSI_COMPONENT[loc]
         for loc in pruned.edited_loci
         if loc in LOCUS_TO_RRSI_COMPONENT
-    ] or candidate.edited_components
+    ]
     return pruned
 
   def save_checkpoint(
@@ -1134,9 +1180,6 @@ class RRSIHarnessOptimizer:
     if fresh and self.audit_log_path.exists():
       self.audit_log_path.unlink()
 
-    # In RRSI mode (default), evolve_tasks is the unified evolve set (k trials per task).
-    # In hybrid_three_split mode, train_tasks is used for failure diagnosis and
-    # selection_tasks is used for the acceptance gate.
     if self.config.evaluation_mode == "rrsi":
       seen_ids: set[str] = set()
       evolve_tasks: list[TerminalBenchTask] = []
@@ -1179,7 +1222,8 @@ class RRSIHarnessOptimizer:
       self.s_star = init_score
       self.score_history = [init_score]
 
-    total_rounds = max(num_iterations, self.config.total_rounds)
+    # P0 #4 Fix: Use the actual requested num_iterations so short runs anneal b_max -> b_min.
+    total_rounds = max(1, num_iterations)
     cand_counter = len(self.audit_log)
 
     for t in range(start_round, num_iterations + 1):
@@ -1221,7 +1265,7 @@ class RRSIHarnessOptimizer:
         cand_counter += 1
         cand_version = f"H{cand_counter}"
 
-        # Crash-safe Proposer call (Fixes P0 #3)
+        # Crash-safe Proposer call
         try:
           raw_candidate = self.propose_candidate(
               parent=incumbent,

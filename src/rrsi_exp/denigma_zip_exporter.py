@@ -3,9 +3,9 @@
 Packages any evolved `Terminus2HarnessConfig` (H*) together with a `TerminalBenchTask`
 into the Harbor / Denigma `.zip` task directory schema (`//third_party/py/harbor/models/task/task.py`):
 1. Materializes task seed files (`task.setup_fn`) into `environment/workspace_seed/`
-   and copies them into `/workspace/` inside `environment/Dockerfile`.
-2. Installs evolved `<skill>/SKILL.md` files into `/workspace/.skills` and configures
-   `skills_dir = "/workspace/.skills"` in `task.toml`.
+   and copies them into `task.workdir` inside `environment/Dockerfile`.
+2. Installs evolved `<skill>/SKILL.md` files into `<workdir>/.skills` and configures
+   `skills_dir` and `workdir` in `task.toml`.
 3. Writes `tests/test.sh` and `task.verifier_extra_files` into `tests/`.
 4. Uses a clean temporary directory so no `_staging_*` folders are left on disk.
 """
@@ -31,6 +31,8 @@ def export_denigma_task_zip(
 ) -> Path:
   """Builds a self-contained Harbor/Denigma task `.zip` embedding `harness`."""
   output_zip_path.parent.mkdir(parents=True, exist_ok=True)
+  workdir = (task.workdir or "/workspace").rstrip("/") or "/"
+  skills_container_dir = task.skills_dir or f"{workdir}/.skills"
 
   with tempfile.TemporaryDirectory(prefix=f"rrsi_export_{task.task_id}_") as tmpdir:
     staging_dir = Path(tmpdir)
@@ -47,12 +49,12 @@ def export_denigma_task_zip(
 
     # 2. Materialize evolved SKILL.md files into `environment/workspace_seed/.skills/<name>/SKILL.md`
     skill_bullet_list = []
-    for skill in harness.skills:
+    for skill in list(task.task_skills) + list(harness.skills):
       s_folder = skills_dir / skill.name
       s_folder.mkdir(parents=True, exist_ok=True)
       (s_folder / "SKILL.md").write_text(skill.to_markdown())
       skill_bullet_list.append(
-          f"- **{skill.name}** (`/workspace/.skills/{skill.name}/SKILL.md`): "
+          f"- **{skill.name}** (`{skills_container_dir}/{skill.name}/SKILL.md`): "
           f"{skill.description}"
       )
 
@@ -72,15 +74,15 @@ def export_denigma_task_zip(
         json.dumps(harness.to_dict(), indent=2)
     )
 
-    # 4. Write `environment/Dockerfile` copying `workspace_seed/` into `/workspace/`
+    # 4. Write `environment/Dockerfile` copying `workspace_seed/` into `workdir`
     dockerfile_content = (
         f"FROM {base_docker_image}\n"
         "ENV DEBIAN_FRONTEND=noninteractive\n"
         "RUN apt-get update && apt-get install -y --no-install-recommends \\\n"
-        "    python3 python3-pip sqlite3 jq bash coreutils grep sed gawk tmux \\\n"
+        "    python3 python3-pip python3-pytest sqlite3 jq bash coreutils grep sed gawk tmux \\\n"
         "    && rm -rf /var/lib/apt/lists/*\n"
-        "WORKDIR /workspace\n"
-        "COPY workspace_seed/ /workspace/\n"
+        f"WORKDIR {workdir}\n"
+        f"COPY workspace_seed/ {workdir}/\n"
         "COPY rrsi_verify.py /usr/local/bin/rrsi-verify\n"
         "RUN chmod +x /usr/local/bin/rrsi-verify\n"
     )
@@ -100,7 +102,7 @@ def export_denigma_task_zip(
         "---\n"
         f"### RRSI Evolved Execution & Self-Verification Protocol ({harness.version})\n\n"
         f"**Pre-Completion Gate Checklist:**\n{clean_gate}\n\n"
-        f"**Installed Workspace Skills (`/workspace/.skills/`):**\n{skills_section_md}\n"
+        f"**Installed Workspace Skills (`{skills_container_dir}/`):**\n{skills_section_md}\n"
     )
     (staging_dir / "instruction.md").write_text(evolved_instruction)
 
@@ -122,7 +124,8 @@ def export_denigma_task_zip(
         "cpus = 2\n"
         "memory_mb = 4096\n"
         "storage_mb = 10240\n"
-        'skills_dir = "/workspace/.skills"\n'
+        f'workdir = "{workdir}"\n'
+        f'skills_dir = "{skills_container_dir}"\n'
     )
     (staging_dir / "task.toml").write_text(task_toml)
 

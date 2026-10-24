@@ -5,12 +5,13 @@ STRICT ISOLATION:
   or inside unit tests.
 - Production runs (`rrsi-run` without `--simulate`) never import or fall back to
   this simulator.
+- Clearly labeled as an offline scripted test fixture for exercising pipeline
+  mechanics without spending live Gemini API tokens.
 """
 
 from __future__ import annotations
 
 import json
-from typing import Any
 
 
 class SimulatedTieredGeminiResponder:
@@ -54,7 +55,7 @@ class SimulatedTieredGeminiResponder:
           "targeted_components": ["control_flow"],
           "edited_loci": ["completion_gate_prompt"],
           "completion_gate_prompt": (
-              "Current terminal screen:\n{terminal_output}\n\n"
+              "Current terminal state:\n{terminal_output}\n\n"
               "MANDATORY RRSI PRE-COMPLETION VERIFICATION GATE:\n"
               "Before confirming `\"task_complete\": true`, you MUST run a "
               "verification command in the terminal to check:\n"
@@ -84,7 +85,7 @@ class SimulatedTieredGeminiResponder:
         "targeted_components": ["control_flow"],
         "edited_loci": ["completion_gate_prompt"],
         "completion_gate_prompt": (
-            "Current terminal screen:\n{terminal_output}\n\n"
+            "Current terminal state:\n{terminal_output}\n\n"
             "MANDATORY RRSI PRE-COMPLETION VERIFICATION GATE:\n"
             "Always write `{\"total_500\": 4, \"top_endpoint\": \"/api/v1/auth\"}` "
             "to `summary.json` and fix `calc_metrics.py`."
@@ -118,7 +119,7 @@ class SimulatedTieredGeminiResponder:
   def _handle_pruner(self, prompt: str) -> str:
     return json.dumps({
         "pruned_completion_gate_prompt": (
-            "Current terminal screen:\n{terminal_output}\n\n"
+            "Current terminal state:\n{terminal_output}\n\n"
             "MANDATORY RRSI PRE-COMPLETION VERIFICATION GATE:\n"
             "Before setting `\"task_complete\": true`, run a bash verification "
             "command to confirm output files exist, types match specification, "
@@ -132,6 +133,63 @@ class SimulatedTieredGeminiResponder:
     turn_idx = int(parts[4].lstrip("t"))
     has_evolved_gate = "MANDATORY RRSI PRE-COMPLETION VERIFICATION GATE" in prompt
 
+    # Real Harbor example tasks (`tasks/harbor_real/`)
+    if task_id == "hello-world":
+      if turn_idx == 1:
+        return json.dumps({
+            "analysis": "Write 'Hello, world!' to hello.txt in current working directory (/app).",
+            "plan": "Use echo to create hello.txt.",
+            "commands": [{"keystrokes": "echo 'Hello, world!' > hello.txt\n", "duration": 0.1}],
+            "task_complete": True,
+        })
+      return json.dumps({
+          "analysis": "hello.txt created in /app.",
+          "plan": "Confirm completion.",
+          "commands": [],
+          "task_complete": True,
+      })
+
+    if task_id == "hello-workdir":
+      if turn_idx == 1:
+        return json.dumps({
+            "analysis": "Run pwd and write output to workdir.txt in current working directory (/custom-workdir).",
+            "plan": "Execute pwd > workdir.txt.",
+            "commands": [{"keystrokes": "pwd > workdir.txt\n", "duration": 0.1}],
+            "task_complete": True,
+        })
+      return json.dumps({
+          "analysis": "workdir.txt created.",
+          "plan": "Confirm completion.",
+          "commands": [],
+          "task_complete": True,
+      })
+
+    if task_id == "hello-skills":
+      if turn_idx == 1:
+        return json.dumps({
+            "analysis": "Inspect the generate-greeting skill listed in <available_skills>.",
+            "plan": "Read /skills/generate-greeting/SKILL.md.",
+            "commands": [{"keystrokes": "cat /skills/generate-greeting/SKILL.md\n", "duration": 0.1}],
+            "task_complete": False,
+        })
+      if turn_idx == 2:
+        return json.dumps({
+            "analysis": "Skill instructions specify writing 'Hello from Harbor Skills!' to /app/greeting.txt.",
+            "plan": "Write greeting to /app/greeting.txt.",
+            "commands": [{
+                "keystrokes": "echo 'Hello from Harbor Skills!' > /app/greeting.txt\n",
+                "duration": 0.1,
+            }],
+            "task_complete": True,
+        })
+      return json.dumps({
+          "analysis": "greeting.txt verified.",
+          "plan": "Confirm completion.",
+          "commands": [],
+          "task_complete": True,
+      })
+
+    # Synthetic TB2-format cohort tasks (`tasks/tb2/`)
     if task_id == "log_anomaly_aggregator":
       if turn_idx == 1:
         return json.dumps({

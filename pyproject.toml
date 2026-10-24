@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rrsi-exp"
-version = "0.3.0"
+version = "0.4.0"
 description = "Regularized Recursive Self-Improvement (RRSI arXiv:2609.24972 + AIDE^2 arXiv:2609.26457) for Terminus-2 Agent Harnesses"
 readme = "README.md"
 requires-python = ">=3.11,<3.15"

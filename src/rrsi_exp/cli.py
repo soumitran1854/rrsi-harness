@@ -1,12 +1,12 @@
 """Command-Line Interface for RRSI (arXiv:2609.24972) + AIDE^2 (arXiv:2609.26457).
 
 Supported Modes:
-- `--mode single` : Run 1-3 Terminal-Bench 2 tasks with H0 to verify containers & verifiers.
+- `--mode single` : Run 1-3 Terminal-Bench 2 / Harbor tasks with H0 to verify containers & verifiers.
 - `--mode pilot`  : Run repeated H0 trials to calibrate RRSI's empirical noise band delta.
-- `--mode demo`   : Run a 2-round RRSI workflow (use `--simulate` for offline fixture).
+- `--mode demo`   : Run a 2-round RRSI workflow (use `--simulate` for offline scripted test fixture).
 - `--mode evolve` : Run the full multi-round RRSI evolutionary loop (Table 5 defaults).
 
-Key Safeguards (v0.3.0):
+Key Safeguards (v0.4.0):
 - Never silently falls back to the simulator: requires either `GEMINI_API_KEY`
   or an explicit `--simulate` flag.
 - Writes all run outputs under `experiments/<timestamp>_<mode>/` (or `--output-dir`),
@@ -92,6 +92,7 @@ def run_rrsi_workflow(
     fresh: bool = False,
     resume_from: Path | None = None,
     parallel_trials: int = 4,
+    max_turns: int = 30,
 ) -> dict[str, Any]:
   """Runs the requested RRSI workflow mode and writes outputs to `output_dir`."""
   if output_dir is None:
@@ -105,7 +106,7 @@ def run_rrsi_workflow(
     raise LLMConfigurationError(
         "GEMINI_API_KEY is not set in the environment. "
         "Set GEMINI_API_KEY for a live Gemini API run, or pass `--simulate` "
-        "explicitly to run with the offline deterministic test fixture."
+        "explicitly to run with the offline scripted test fixture."
     )
 
   responder = None
@@ -136,8 +137,9 @@ def run_rrsi_workflow(
       if candidates_per_round is not None
       else (1 if mode == "demo" and simulate else 2)
   )
+  num_iters = iterations if iterations is not None else (2 if mode == "demo" else 20)
   reg_cfg = RRSIRegularizationConfig(
-      total_rounds=iterations or (2 if mode == "demo" else 20),
+      total_rounds=num_iters,
       trials_per_task_k=seeds,
       candidates_per_round_m=m_cands,
       max_parallel_trials=parallel_trials,
@@ -158,7 +160,7 @@ def run_rrsi_workflow(
       else "Host Fallback /usr/bin/tmux (unit-test mode)"
   )
   api_label = (
-      "OFFLINE DETERMINISTIC SMOKE-TEST FIXTURE (`--simulate`)"
+      "OFFLINE SCRIPTED TEST FIXTURE (`--simulate`, non-empirical smoke test)"
       if simulate
       else "LIVE GEMINI REST API (`x-goog-api-key` header)"
   )
@@ -170,7 +172,7 @@ def run_rrsi_workflow(
   print(f" LLM API Mode    : {api_label}")
   print(
       f" Task Cohort     : |D_evolve|={len(evolve_cohort)} (k={seeds} trials/task), "
-      f"|D_test|={len(test_tasks)}"
+      f"|D_test|={len(test_tasks)}, max_turns={max_turns}"
   )
   print("=" * 78)
 
@@ -179,8 +181,9 @@ def run_rrsi_workflow(
     print(f" Pre-flight Tier Smoke Test: {tier_status}")
 
   if mode == "single":
-    target_tasks = (evolve_cohort + test_tasks)[: max(1, len(task_ids or [1, 2]))]
-    h0 = Terminus2HarnessConfig(version="H0")
+    all_single = evolve_cohort + test_tasks
+    target_tasks = all_single if task_ids else all_single[: max(1, min(3, len(all_single)))]
+    h0 = Terminus2HarnessConfig(version="H0", max_turns=max_turns)
     records = optimizer.evaluate_cohort(
         h0, target_tasks, split_tag="single_debug", seeds=(0,)
     )
@@ -198,7 +201,6 @@ def run_rrsi_workflow(
     print(json.dumps(report, indent=2))
     return report
 
-  num_iters = iterations if iterations is not None else (2 if mode == "demo" else 10)
   seed_list = tuple(range(max(1, seeds)))
 
   champion, test_summary = optimizer.evolve(
@@ -283,6 +285,11 @@ def run_rrsi_workflow(
       "execution_mode": mode,
       "evaluation_mode": reg_cfg.evaluation_mode,
       "live_api_used": not simulate,
+      "simulated_fixture_note": (
+          "Scripted offline test fixture (--simulate); non-empirical smoke test."
+          if simulate
+          else "Live Gemini API evaluation."
+      ),
       "output_dir": str(output_dir),
       "test_summary": test_summary,
       "audit_log": [asdict(e) for e in optimizer.audit_log],
@@ -305,7 +312,7 @@ def main() -> None:
       "--mode",
       choices=["single", "pilot", "demo", "evolve"],
       default="demo",
-      help="Execution mode: single (debug 1-2 TB2 tasks), pilot (calibrate H0 delta), demo, or evolve",
+      help="Execution mode: single (debug TB2/Harbor tasks), pilot (calibrate H0 delta), demo, or evolve",
   )
   parser.add_argument(
       "--eval-mode",
@@ -317,7 +324,7 @@ def main() -> None:
       "--iterations",
       type=int,
       default=None,
-      help="Number of evolutionary rounds T (defaults to 2 for demo, 10 for evolve)",
+      help="Number of evolutionary rounds T (defaults to 2 for demo, 20 for evolve)",
   )
   parser.add_argument(
       "--seeds",
@@ -357,7 +364,7 @@ def main() -> None:
   parser.add_argument(
       "--simulate",
       action="store_true",
-      help="Explicitly use the offline deterministic simulator fixture instead of live Gemini API",
+      help="Explicitly use the offline scripted simulator fixture instead of live Gemini API",
   )
   parser.add_argument(
       "--allow-host-fallback",
@@ -381,6 +388,12 @@ def main() -> None:
       default=4,
       help="Maximum parallel Docker trial evaluations (default: 4)",
   )
+  parser.add_argument(
+      "--max-turns",
+      type=int,
+      default=30,
+      help="Maximum turns per trial rollout (default: 30)",
+  )
   args = parser.parse_args()
   run_rrsi_workflow(
       mode=args.mode,
@@ -397,6 +410,7 @@ def main() -> None:
       fresh=args.fresh,
       resume_from=args.resume,
       parallel_trials=args.parallel_trials,
+      max_turns=args.max_turns,
   )
 
 
