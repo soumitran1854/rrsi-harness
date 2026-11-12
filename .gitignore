@@ -8,11 +8,20 @@ __pycache__/
 build/
 dist/
 
+# API keys & local secrets (NEVER commit live keys!)
+config/api_keys.txt
+.env
+*.key
+
 # Experiment & trial outputs (written under experiments/)
 experiments/
 runs/
+rounds/
 diffs/
 exports/
 checkpoints/
 audit_log.jsonl
 rrsi_telemetry.json
+
+# Slide-building environment (python-pptx)
+.ppt-env/

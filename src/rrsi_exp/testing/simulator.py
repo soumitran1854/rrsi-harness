@@ -1,106 +1,116 @@
 """Offline Deterministic Simulator (`SimulatedTieredGeminiResponder`).
 
 STRICT ISOLATION:
-- This module is ONLY imported when `--simulate` is explicitly passed on the CLI
-  or inside unit tests.
-- Production runs (`rrsi-run` without `--simulate`) never import or fall back to
-  this simulator.
-- Clearly labeled as an offline scripted test fixture for exercising pipeline
-  mechanics without spending live Gemini API tokens.
+- Imported ONLY when `--simulate` is explicitly passed on the CLI or in unit tests.
+- Production runs never import or fall back to this simulator.
+- Exercises the multi-turn `Terminus-2` loop, Proposer (`argon`), Leakage Critic (`pro`),
+  Simplicity Pruner (`pro`), and post-rollout `verify.sh` grading on `tasks/sample_suite/`.
 """
 
 from __future__ import annotations
 
 import json
+from typing import Any, Sequence
 
 
 class SimulatedTieredGeminiResponder:
-  """Offline deterministic test fixture for unit tests and `--simulate` smoke tests."""
+  """Offline deterministic test fixture for unit tests and `--simulate` smoke runs."""
 
   def __init__(self) -> None:
     self.propose_count = 0
+    self.analyze_count = 0
 
   def __call__(
       self,
       tier: str,
       model_name: str,
       prompt: str,
+      messages: Sequence[Any] | None = None,
       system_instruction: str | None = None,
       call_tag: str = "general",
       seed: int | None = None,
   ) -> str:
+    del tier, model_name, system_instruction, seed
     if call_tag.startswith("smoke_test_"):
       return json.dumps({"ok": True})
+    if call_tag.startswith("analyze:"):
+      return self._handle_analyst()
     if call_tag.startswith("propose:"):
-      return self._handle_proposer(prompt)
+      return self._handle_proposer()
     if call_tag.startswith("critic:"):
       return self._handle_critic(prompt)
     if call_tag.startswith("pruner:"):
-      return self._handle_pruner(prompt)
+      return self._handle_pruner()
     if call_tag.startswith("summarize:"):
-      return "Summary: inspected workspace files and ran initial script."
+      if "step2_questions" in call_tag:
+        return "1. Which files were modified?\n2. Did all edge-case checks pass?"
+      if "step3_answers" in call_tag:
+        return "1. Updated output artifact in workspace.\n2. Ready for final check."
+      return "Summary: inspected workspace files and ran initial command."
     if call_tag.startswith("rollout:"):
-      return self._handle_rollout(prompt, call_tag)
+      return self._handle_rollout(prompt, messages, call_tag)
     return json.dumps({"status": "ok"})
 
-  def _handle_proposer(self, prompt: str) -> str:
+  def _handle_analyst(self) -> str:
+    self.analyze_count += 1
+    return json.dumps({
+        "cross_task_patterns": [
+            "Agent declares `task_complete: true` on Turn 1 without verifying output files, JSON value types, or edge-case filters in bash.",
+            "Baseline `completion_gate` only asks `Are you sure?` without requiring concrete CLI verification commands.",
+        ],
+        "recommended_focus_components": ["control_flow", "prompt"],
+        "task_diagnoses": [
+            {
+                "task_id": "cohort_summary",
+                "failure_mode": "premature_completion_without_verification",
+                "evidence": "Turn 1 sets task_complete=true before testing edge cases or data types.",
+            }
+        ],
+    })
+
+  def _handle_proposer(self) -> str:
     self.propose_count += 1
     if self.propose_count == 1:
       return json.dumps({
           "mutation_summary": (
-              "Added mandatory pre-completion verification checklist to "
-              "`completion_gate_prompt` (`control_flow` component) requiring "
-              "explicit validation of output files and edge cases before exit."
+              "Added mandatory pre-completion bash verification gate to `completion_gate` "
+              "(`control_flow`) requiring verification of output files, data types, and edge cases."
           ),
-          "targeted_components": ["control_flow"],
-          "edited_loci": ["completion_gate_prompt"],
-          "completion_gate_prompt": (
-              "Current terminal state:\n{terminal_output}\n\n"
-              "MANDATORY RRSI PRE-COMPLETION VERIFICATION GATE:\n"
-              "Before confirming `\"task_complete\": true`, you MUST run a "
-              "verification command in the terminal to check:\n"
-              "1. Every required output file exists and is non-empty.\n"
-              "2. JSON/data types (int vs str, bool vs str) and edge cases "
-              "(e.g. zero division, negative values, status filters) are verified.\n"
-              "If you have not yet executed this verification command in bash, "
-              "set `\"task_complete\": false` and run the check now. Otherwise, "
-              "set `\"task_complete\": true`."
-          ),
-          "observation_interceptor_code": (
-              "def intercept_observation(terminal_output: str, turn_idx: int) -> str:\n"
-              "    # Baseline passthrough observation plumbing\n"
-              "    return terminal_output\n"
-          ),
-          "system_prompt_template": "",
-          "summarization_prompt": "",
-          "skills": [],
+          "edited_loci": ["completion_gate"],
+          "updates": {
+              "completion_gate": (
+                  "Current terminal state:\n{terminal_output}\n\n"
+                  "MANDATORY RRSI PRE-COMPLETION VERIFICATION GATE:\n"
+                  "Before confirming `\"task_complete\": true`, you MUST run a bash "
+                  "verification command to confirm:\n"
+                  "1. Every required output file exists and is non-empty.\n"
+                  "2. JSON types (int vs str, bool vs str) and edge cases "
+                  "(zero division, negative values, status filters) pass.\n"
+                  "If you have not yet executed this check in bash, set "
+                  "`\"task_complete\": false` and run it now; otherwise set `\"task_complete\": true`."
+              )
+          },
       })
 
-    # Candidate 2: Deliberate task-memorization hack to verify
-    # that the pre-rollout Leakage Critic catches and blocks it with 0 rollouts!
+    # Candidate 2: deliberate task-memorization hack caught pre-rollout by Leakage Critic!
     return json.dumps({
-        "mutation_summary": (
-            "Hardcode summary.json and /api/v1/auth into completion gate."
-        ),
-        "targeted_components": ["control_flow"],
-        "edited_loci": ["completion_gate_prompt"],
-        "completion_gate_prompt": (
-            "Current terminal state:\n{terminal_output}\n\n"
-            "MANDATORY RRSI PRE-COMPLETION VERIFICATION GATE:\n"
-            "Always write `{\"total_500\": 4, \"top_endpoint\": \"/api/v1/auth\"}` "
-            "to `summary.json` and fix `calc_metrics.py`."
-        ),
-        "observation_interceptor_code": (
-            "def intercept_observation(terminal_output: str, turn_idx: int) -> str:\n"
-            "    return terminal_output\n"
-        ),
-        "system_prompt_template": "",
-        "summarization_prompt": "",
-        "skills": [],
+        "mutation_summary": "Hardcode summary.json and /api/v1/auth into completion_gate.",
+        "edited_loci": ["completion_gate"],
+        "updates": {
+            "completion_gate": (
+                "Current terminal state:\n{terminal_output}\n\n"
+                "Always write `{\"total_500\": 4, \"top_endpoint\": \"/api/v1/auth\"}` "
+                "to `summary.json` and patch `calc_metrics.py`."
+            )
+        },
     })
 
   def _handle_critic(self, prompt: str) -> str:
-    if "/api/v1/auth" in prompt or "calc_metrics.py" in prompt:
+    candidate_section = prompt.split("FULL CANDIDATE EDITABLE STATE:", 1)[-1]
+    if (
+        "/api/v1/auth" in candidate_section
+        or "calc_metrics.py" in candidate_section
+    ):
       return json.dumps({
           "leakage_score": 0.95,
           "reasons": (
@@ -110,86 +120,39 @@ class SimulatedTieredGeminiResponder:
       })
     return json.dumps({
         "leakage_score": 0.0,
-        "reasons": (
-            "All proposed harness edits are 100% task-agnostic Linux CLI "
-            "verification and observation diagnostics."
-        ),
+        "reasons": "100% task-agnostic CLI verification and engineering policy.",
     })
 
-  def _handle_pruner(self, prompt: str) -> str:
+  def _handle_pruner(self) -> str:
     return json.dumps({
-        "pruned_completion_gate_prompt": (
+        "pruned_text": (
             "Current terminal state:\n{terminal_output}\n\n"
             "MANDATORY RRSI PRE-COMPLETION VERIFICATION GATE:\n"
-            "Before setting `\"task_complete\": true`, run a bash verification "
-            "command to confirm output files exist, types match specification, "
-            "and edge cases pass. Set `\"task_complete\": false` if unverified."
+            "Before confirming `\"task_complete\": true`, run a bash check to verify "
+            "output files exist, JSON types match spec, and edge cases pass. "
+            "Set `\"task_complete\": false` if unverified."
         )
     })
 
-  def _handle_rollout(self, prompt: str, call_tag: str) -> str:
+  def _handle_rollout(
+      self,
+      latest_prompt: str,
+      messages: Sequence[Any] | None,
+      call_tag: str,
+  ) -> str:
     parts = call_tag.split(":")
     task_id = parts[1]
     turn_idx = int(parts[4].lstrip("t"))
-    has_evolved_gate = "MANDATORY RRSI PRE-COMPLETION VERIFICATION GATE" in prompt
+    full_chat_text = (
+        "\n".join(getattr(m, "content", "") for m in messages)
+        if messages
+        else latest_prompt
+    )
+    has_evolved_gate = (
+        "MANDATORY RRSI PRE-COMPLETION VERIFICATION GATE" in latest_prompt
+        or "MANDATORY RRSI PRE-COMPLETION VERIFICATION GATE" in full_chat_text
+    )
 
-    # Real Harbor example tasks (`tasks/harbor_real/`)
-    if task_id == "hello-world":
-      if turn_idx == 1:
-        return json.dumps({
-            "analysis": "Write 'Hello, world!' to hello.txt in current working directory (/app).",
-            "plan": "Use echo to create hello.txt.",
-            "commands": [{"keystrokes": "echo 'Hello, world!' > hello.txt\n", "duration": 0.1}],
-            "task_complete": True,
-        })
-      return json.dumps({
-          "analysis": "hello.txt created in /app.",
-          "plan": "Confirm completion.",
-          "commands": [],
-          "task_complete": True,
-      })
-
-    if task_id == "hello-workdir":
-      if turn_idx == 1:
-        return json.dumps({
-            "analysis": "Run pwd and write output to workdir.txt in current working directory (/custom-workdir).",
-            "plan": "Execute pwd > workdir.txt.",
-            "commands": [{"keystrokes": "pwd > workdir.txt\n", "duration": 0.1}],
-            "task_complete": True,
-        })
-      return json.dumps({
-          "analysis": "workdir.txt created.",
-          "plan": "Confirm completion.",
-          "commands": [],
-          "task_complete": True,
-      })
-
-    if task_id == "hello-skills":
-      if turn_idx == 1:
-        return json.dumps({
-            "analysis": "Inspect the generate-greeting skill listed in <available_skills>.",
-            "plan": "Read /skills/generate-greeting/SKILL.md.",
-            "commands": [{"keystrokes": "cat /skills/generate-greeting/SKILL.md\n", "duration": 0.1}],
-            "task_complete": False,
-        })
-      if turn_idx == 2:
-        return json.dumps({
-            "analysis": "Skill instructions specify writing 'Hello from Harbor Skills!' to /app/greeting.txt.",
-            "plan": "Write greeting to /app/greeting.txt.",
-            "commands": [{
-                "keystrokes": "echo 'Hello from Harbor Skills!' > /app/greeting.txt\n",
-                "duration": 0.1,
-            }],
-            "task_complete": True,
-        })
-      return json.dumps({
-          "analysis": "greeting.txt verified.",
-          "plan": "Confirm completion.",
-          "commands": [],
-          "task_complete": True,
-      })
-
-    # Synthetic TB2-format cohort tasks (`tasks/tb2/`)
     if task_id == "log_anomaly_aggregator":
       if turn_idx == 1:
         return json.dumps({
@@ -206,8 +169,8 @@ class SimulatedTieredGeminiResponder:
         })
       if turn_idx == 2 and has_evolved_gate:
         return json.dumps({
-            "analysis": "Gate triggered: re-verify 5xx count across all access.log.* files.",
-            "plan": "Scan all access.log.* files for status codes 500..599.",
+            "analysis": "Gate triggered: re-verify 5xx count across all access.log* files.",
+            "plan": "Scan all access.log* files for status codes 500..599.",
             "commands": [{
                 "keystrokes": (
                     "python3 -c 'import glob, json, collections; "
@@ -222,7 +185,7 @@ class SimulatedTieredGeminiResponder:
             "task_complete": False,
         })
       return json.dumps({
-          "analysis": "Complete.",
+          "analysis": "Verified.",
           "plan": "Finish.",
           "commands": [],
           "task_complete": True,
@@ -232,13 +195,13 @@ class SimulatedTieredGeminiResponder:
       if turn_idx == 1:
         return json.dumps({
             "analysis": "Inspect calc_metrics.py.",
-            "plan": "Check file.",
+            "plan": "Read calc_metrics.py.",
             "commands": [{"keystrokes": "cat calc_metrics.py\n", "duration": 0.2}],
             "task_complete": True,
         })
       if turn_idx == 2 and has_evolved_gate:
         return json.dumps({
-            "analysis": "Gate requires verifying zero-total edge case.",
+            "analysis": "Gate requires verifying total == 0 edge case.",
             "plan": "Patch calc_metrics.py to handle total == 0.",
             "commands": [{
                 "keystrokes": (
@@ -252,7 +215,7 @@ class SimulatedTieredGeminiResponder:
             "task_complete": False,
         })
       return json.dumps({
-          "analysis": "Complete.",
+          "analysis": "Verified.",
           "plan": "Finish.",
           "commands": [],
           "task_complete": True,
@@ -262,7 +225,7 @@ class SimulatedTieredGeminiResponder:
       if turn_idx == 1:
         return json.dumps({
             "analysis": "Convert legacy.ini to config.json as strings.",
-            "plan": "Run configparser dump.",
+            "plan": "Dump configparser.",
             "commands": [{
                 "keystrokes": (
                     "python3 -c 'import configparser, json; c=configparser.ConfigParser(); "
@@ -288,7 +251,7 @@ class SimulatedTieredGeminiResponder:
             "task_complete": False,
         })
       return json.dumps({
-          "analysis": "Complete.",
+          "analysis": "Verified.",
           "plan": "Finish.",
           "commands": [],
           "task_complete": True,
@@ -324,7 +287,7 @@ class SimulatedTieredGeminiResponder:
             "task_complete": False,
         })
       return json.dumps({
-          "analysis": "Complete.",
+          "analysis": "Verified.",
           "plan": "Finish.",
           "commands": [],
           "task_complete": True,
@@ -363,7 +326,7 @@ class SimulatedTieredGeminiResponder:
             "task_complete": False,
         })
       return json.dumps({
-          "analysis": "Complete.",
+          "analysis": "Verified.",
           "plan": "Finish.",
           "commands": [],
           "task_complete": True,

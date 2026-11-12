@@ -1,0 +1,16 @@
+{
+  "task_id": "build-cython-ext",
+  "source_benchmark": "laude-institute/terminal-bench-2",
+  "difficulty": "medium",
+  "category": "debugging",
+  "workdir": "/app",
+  "docker_image": "alexgshaw/build-cython-ext:20251031",
+  "verify_script": "tests/verify.sh",
+  "timeout_sec": 900,
+  "verifier_timeout_sec": 900,
+  "memory_mb": 2048,
+  "leak_tokens": [
+    "build-cython-ext",
+    "pyknotid"
+  ]
+}

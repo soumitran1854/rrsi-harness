@@ -1,0 +1,13 @@
+# Copy this file to `config/api_keys.txt` (git-ignored) and paste your 1..7+ Gemini API keys.
+# One key per line (or comma-separated). Lines starting with `#` are ignored.
+#
+# With 7 keys at 60 RPM/key, `GeminiApiKeyPool` automatically load-balances across all 7 keys
+# (~420 aggregate RPM) and fails over instantaneously if any single key hits HTTP 429!
+
+# AIzaSyExampleKeySlot1_ReplaceMe
+# AIzaSyExampleKeySlot2_ReplaceMe
+# AIzaSyExampleKeySlot3_ReplaceMe
+# AIzaSyExampleKeySlot4_ReplaceMe
+# AIzaSyExampleKeySlot5_ReplaceMe
+# AIzaSyExampleKeySlot6_ReplaceMe
+# AIzaSyExampleKeySlot7_ReplaceMe

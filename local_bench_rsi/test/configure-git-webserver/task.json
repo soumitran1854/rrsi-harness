@@ -1,0 +1,15 @@
+{
+  "task_id": "configure-git-webserver",
+  "source_benchmark": "laude-institute/terminal-bench-2",
+  "difficulty": "hard",
+  "category": "system-administration",
+  "workdir": "/app",
+  "docker_image": "alexgshaw/configure-git-webserver:20251031",
+  "verify_script": "tests/test.sh",
+  "timeout_sec": 900,
+  "verifier_timeout_sec": 900,
+  "memory_mb": 2048,
+  "leak_tokens": [
+    "configure-git-webserver"
+  ]
+}

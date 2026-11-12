@@ -1,0 +1,36 @@
+{
+  "source_repo": "https://github.com/laude-institute/terminal-bench-2",
+  "sampling_seed": 42,
+  "filter": {
+    "max_agent_timeout_sec": 900,
+    "max_memory_mb": 4096,
+    "exclude_nested_vm": true
+  },
+  "eligible_pool_size": 47,
+  "n_train": 10,
+  "n_test": 10,
+  "train_tasks": [
+    "build-cython-ext",
+    "cobol-modernization",
+    "count-dataset-tokens",
+    "git-multibranch",
+    "hf-model-inference",
+    "kv-store-grpc",
+    "regex-log",
+    "sqlite-db-truncate",
+    "torch-tensor-parallelism",
+    "tune-mjcf"
+  ],
+  "test_tasks": [
+    "adaptive-rejection-sampler",
+    "build-pmars",
+    "configure-git-webserver",
+    "db-wal-recovery",
+    "git-leak-recovery",
+    "headless-terminal",
+    "log-summary-date-ranges",
+    "overfull-hbox",
+    "pytorch-model-recovery",
+    "sqlite-with-gcov"
+  ]
+}

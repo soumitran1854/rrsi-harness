@@ -1,0 +1,1 @@
+Aggregate all 5xx HTTP errors (status codes 500-599) across every `access.log*` file in `/workspace` and write `summary.json` with keys `"total_500"` (int count of 5xx lines) and `"top_endpoint"` (endpoint with most 5xx errors; break ties alphabetically).

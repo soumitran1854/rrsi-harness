@@ -1,0 +1,16 @@
+{
+  "task_id": "torch-tensor-parallelism",
+  "source_benchmark": "laude-institute/terminal-bench-2",
+  "difficulty": "hard",
+  "category": "software-engineering",
+  "workdir": "/app",
+  "docker_image": "alexgshaw/torch-tensor-parallelism:20251031",
+  "verify_script": "tests/verify.sh",
+  "timeout_sec": 900,
+  "verifier_timeout_sec": 900,
+  "memory_mb": 4096,
+  "leak_tokens": [
+    "parallel_linear.py",
+    "torch-tensor-parallelism"
+  ]
+}

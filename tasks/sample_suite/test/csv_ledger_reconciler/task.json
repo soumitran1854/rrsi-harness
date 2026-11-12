@@ -1,0 +1,11 @@
+{
+  "task_id": "csv_ledger_reconciler",
+  "workdir": "/workspace",
+  "timeout_sec": 300,
+  "verifier_timeout_sec": 120,
+  "memory_mb": 2048,
+  "leak_tokens": [
+    "invoices.csv",
+    "reconciled.json"
+  ]
+}

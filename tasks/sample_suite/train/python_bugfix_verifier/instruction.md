@@ -1,0 +1,1 @@
+Fix `calc_metrics.py` in `/workspace` so `compute_rates(successes: int, total: int) -> dict` returns `{"rate": round(successes / total, 4)}` and safely returns `{"rate": 0.0}` when `total == 0` instead of raising `ZeroDivisionError`.

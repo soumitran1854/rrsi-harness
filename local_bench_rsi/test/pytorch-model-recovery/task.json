@@ -1,0 +1,19 @@
+{
+  "task_id": "pytorch-model-recovery",
+  "source_benchmark": "laude-institute/terminal-bench-2",
+  "difficulty": "medium",
+  "category": "model-training",
+  "workdir": "/app",
+  "docker_image": "alexgshaw/pytorch-model-recovery:20251031",
+  "verify_script": "tests/verify.sh",
+  "timeout_sec": 900,
+  "verifier_timeout_sec": 900,
+  "memory_mb": 2048,
+  "leak_tokens": [
+    "dataset.pt",
+    "model.pt",
+    "pytorch-model-recovery",
+    "weights.pt",
+    "weights_gtruth.pt"
+  ]
+}

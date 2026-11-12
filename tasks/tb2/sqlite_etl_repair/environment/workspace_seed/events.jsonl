@@ -1,4 +1,0 @@
-{"id": "e1", "service": "auth", "latency_ms": 42}
-{"id": "e2", "service": "search", "latency_ms": -5}
-{"id": "e3", "service": "auth", "latency_ms": 118}
-{"id": "e4", "service": "billing", "latency_ms": 180}

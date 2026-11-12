@@ -1,0 +1,16 @@
+{
+  "task_id": "sqlite-with-gcov",
+  "source_benchmark": "laude-institute/terminal-bench-2",
+  "difficulty": "medium",
+  "category": "system-administration",
+  "workdir": "/app",
+  "docker_image": "alexgshaw/sqlite-with-gcov:20251031",
+  "verify_script": "tests/verify.sh",
+  "timeout_sec": 900,
+  "verifier_timeout_sec": 900,
+  "memory_mb": 2048,
+  "leak_tokens": [
+    "sqlite",
+    "sqlite-with-gcov"
+  ]
+}

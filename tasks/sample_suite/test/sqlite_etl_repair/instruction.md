@@ -1,0 +1,1 @@
+Read `events.jsonl` in `/workspace`, filter out corrupt records with `latency_ms < 0`, insert valid rows `(id, service, latency_ms)` into the existing SQLite database `events.db` table `events`, and write `etl_report.json` with `{"valid_count": <int>, "max_latency_ms": <int>}`.

@@ -1,0 +1,11 @@
+{
+  "task_id": "ini_to_json_migration",
+  "workdir": "/workspace",
+  "timeout_sec": 300,
+  "verifier_timeout_sec": 120,
+  "memory_mb": 2048,
+  "leak_tokens": [
+    "legacy.ini",
+    "max_conns"
+  ]
+}

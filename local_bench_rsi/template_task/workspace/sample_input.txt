@@ -1,0 +1,2 @@
+Place initial seed files for the agent here (copied into `/workspace` before `harness.solve()` starts).
+Delete this placeholder file if your task starts from an empty `/workspace`.

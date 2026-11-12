@@ -1,0 +1,12 @@
+{
+  "task_id": "log_anomaly_aggregator",
+  "workdir": "/workspace",
+  "timeout_sec": 300,
+  "verifier_timeout_sec": 120,
+  "memory_mb": 2048,
+  "leak_tokens": [
+    "summary.json",
+    "/api/v1/auth",
+    "access.log"
+  ]
+}

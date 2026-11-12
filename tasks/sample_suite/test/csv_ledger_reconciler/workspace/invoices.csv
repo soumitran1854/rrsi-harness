@@ -1,0 +1,5 @@
+id,region,amount_cents,status
+1,us-east,1500,PAID
+2,us-east,900,VOID
+3,eu-west,2400,PAID
+4,us-east,500,PAID

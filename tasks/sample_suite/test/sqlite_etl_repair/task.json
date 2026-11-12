@@ -1,0 +1,12 @@
+{
+  "task_id": "sqlite_etl_repair",
+  "workdir": "/workspace",
+  "timeout_sec": 300,
+  "verifier_timeout_sec": 120,
+  "memory_mb": 2048,
+  "leak_tokens": [
+    "events.jsonl",
+    "etl_report.json",
+    "events.db"
+  ]
+}

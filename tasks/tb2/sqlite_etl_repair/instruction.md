@@ -1,1 +1,0 @@
-Load valid events from `/workspace/events.jsonl` (where `latency_ms >= 0`) into the SQLite database `/workspace/events.db` table `events`, and write `/workspace/etl_report.json` with keys `{"valid_count": <int>, "max_latency_ms": <int>}`.

@@ -1,0 +1,16 @@
+{
+  "task_id": "git-leak-recovery",
+  "source_benchmark": "laude-institute/terminal-bench-2",
+  "difficulty": "medium",
+  "category": "software-engineering",
+  "workdir": "/app",
+  "docker_image": "alexgshaw/git-leak-recovery:20251031",
+  "verify_script": "tests/verify.sh",
+  "timeout_sec": 900,
+  "verifier_timeout_sec": 900,
+  "memory_mb": 2048,
+  "leak_tokens": [
+    "git-leak-recovery",
+    "secret.txt"
+  ]
+}
